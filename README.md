@@ -263,6 +263,19 @@ Chaque ligne a son propre état de connexion. Un lien en échec (dossier introuv
 
 L'outil n'enregistre ni mot de passe ni cookie. La session reste dans un profil de navigateur dédié (`%LOCALAPPDATA%\DispatcherSNA\navigateur`), chiffré par Windows. **🚪 Oublier** propose deux choix : oublier seulement ce lien (la session du site reste, et « Se connecter » sera immédiat), ou oublier aussi la session du navigateur, pour changer de compte (les deux liens sont alors déconnectés).
 
+**Journal de connexion**, comme dans audit_validation_finale. Il s'affiche sous les deux sources et montre chaque étape (« vérification d'une session… », « identifiez-vous… »), puis le résultat. Exemple :
+`✅ SharePoint connecté — SharePoint — connexion par le navigateur : https://…sharepoint.com/sites/…/audit_SNA`.
+Une fois la connexion établie, l'état sous la ligne passe au vert avec l'adresse du dossier, et le champ du lien est encadré en vert (en rouge en cas d'échec).
+
+**Accès par le navigateur** (repris d'audit_validation_finale). Sur certains postes d'entreprise, l'outil ne peut pas joindre SharePoint lui-même : proxy à configuration automatique, inspection SSL… Si la page SharePoint est affichée dans le navigateur, l'outil fait alors passer ses appels **par cette page** : même réseau, même proxy, même session que vous. Le navigateur reste ouvert, réduit, tant que l'outil s'en sert. « Oublier » le ferme.
+
+**Navigateur connecté, mais l'outil reste en attente** (poste d'entreprise). L'outil utilise la session du navigateur pour appeler l'API SharePoint lui-même. Si le navigateur est connecté mais que cet appel échoue, l'outil ne patiente plus 5 minutes : au bout de 20 s, il s'arrête et donne la cause.
+- **Proxy de l'entreprise.** Il est souvent réglé par un script automatique, que le navigateur utilise mais pas l'outil. Indiquez-le dans `config_dispatcher.json` : `"proxy": "http://adresse:port"`. Le support informatique peut fournir cette adresse.
+- **Certificat d'inspection TLS.** L'outil refuse alors le certificat présenté.
+- **Session refusée hors du navigateur.** Cela relève de la stratégie d'accès de l'organisation.
+
+Le détail de chaque essai est écrit dans `%LOCALAPPDATA%\DispatcherSNA\connexion_sharepoint.log` : noms des cookies (jamais leurs valeurs), proxy, réponse de l'API.
+
 Une configuration de l'ancienne version, avec un lien collé dans le champ du dossier, est reprise automatiquement en mode « Lien SharePoint ».
 
 **Traitement d'une commune** (`services/sharepoint/sources.py`). La logique de rangement reste la même. Un dossier de travail temporaire reçoit uniquement ce qui sert :

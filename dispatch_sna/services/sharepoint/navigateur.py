@@ -16,6 +16,14 @@ suivante se fait sans fenêtre (navigateur sans affichage). L'outil n'enregistre
 lui-même aucun cookie ni mot de passe : ils restent dans le profil du
 navigateur, chiffrés par Windows.
 
+**Passage par le navigateur.** Sur certains postes d'entreprise, l'outil ne peut pas
+joindre SharePoint lui-même alors que le navigateur y est connecté : proxy à
+configuration automatique (PAC), inspection SSL, session liée à l'adresse réseau du
+navigateur… :meth:`NavigateurPilote.requete` fait alors faire l'appel à l'API **par la
+page SharePoint ouverte dans le navigateur** (``fetch`` de la page, même origine) : même
+réseau, même proxy, même session que l'utilisateur. Rien n'est contourné : c'est la page
+SharePoint de l'utilisateur qui appelle l'API de son propre site.
+
 Aucune dépendance : le client WebSocket nécessaire au protocole est inclus.
 """
 
@@ -142,6 +150,75 @@ class NavigateurPilote:
         """Tous les cookies du profil (``HttpOnly`` compris), au format CDP."""
         return self._appel("Storage.getCookies").get("cookies", [])
 
+    def _pages(self) -> list[dict]:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/list", timeout=5) as reponse:
+                return [p for p in json.loads(reponse.read().decode("utf-8")) if p.get("type") == "page"]
+        except (OSError, ValueError):
+            return []
+
+    def page_sur(self, hote: str) -> dict | None:
+        """Onglet affichant une page de ``hote`` (l'utilisateur y est donc connecté), sinon ``None``."""
+        hote = hote.lower()
+        for page in self._pages():
+            if (urlsplit(page.get("url", "")).hostname or "").lower() == hote and page.get("webSocketDebuggerUrl"):
+                return page
+        return None
+
+    def requete(self, hote: str, methode: str, url: str, entetes: dict | None = None,
+                donnees: bytes | None = None, delai_s: float = 60) -> tuple[int, bytes, dict]:
+        """Requête HTTP faite **par la page** SharePoint du navigateur : ``(statut, corps, en-têtes)``.
+
+        Statut ``0`` : SharePoint a redirigé vers l'identification (session expirée).
+
+        Raises:
+            NavigateurFerme: navigateur fermé, ou plus aucune page de ``hote``.
+            OSError: échec réseau du navigateur.
+        """
+        if not self.ouvert():
+            raise NavigateurFerme("fenêtre du navigateur fermée : reconnectez-vous (« Se connecter »)")
+        page = self.page_sur(hote)
+        if page is None:
+            raise NavigateurFerme("plus aucune page SharePoint dans le navigateur : reconnectez-vous")
+        entetes = {k: v for k, v in (entetes or {}).items() if k.lower() not in _ENTETES_INTERDITS}
+        corps = base64.b64encode(donnees).decode("ascii") if donnees is not None else None
+        script = _SCRIPT_FETCH % (json.dumps(url), json.dumps(methode), json.dumps(entetes), json.dumps(corps))
+        limite = time.monotonic() + 20
+        while True:
+            try:
+                with _WebSocket(page["webSocketDebuggerUrl"], delai_s=delai_s + 15) as ws:
+                    resultat = ws.appel("Runtime.evaluate", {"expression": script, "awaitPromise": True,
+                                                             "returnByValue": True, "timeout": int(delai_s * 1000)})
+            except (ConnectionError, socket.timeout, RuntimeError) as exc:
+                if not self.ouvert():
+                    raise NavigateurFerme("fenêtre du navigateur fermée : reconnectez-vous") from exc
+                if time.monotonic() < limite:          # page en cours de navigation
+                    time.sleep(0.5)
+                    page = self.page_sur(hote) or page
+                    continue
+                raise OSError(f"le navigateur n'a pas répondu ({exc})") from exc
+            if "exceptionDetails" in resultat:
+                details = resultat["exceptionDetails"]
+                texte = (details.get("exception") or {}).get("description") or details.get("text") or "erreur"
+                raise OSError(f"le navigateur n'a pas pu joindre SharePoint : {texte.splitlines()[0]}")
+            reponse = json.loads(resultat["result"]["value"])
+            if reponse.get("pas_prete"):
+                if time.monotonic() < limite:
+                    time.sleep(0.5)
+                    continue
+                raise OSError("l'onglet du navigateur n'affiche pas la page SharePoint")
+            return reponse["statut"], base64.b64decode(reponse["corps"]), reponse["entetes"]
+
+    def reduire(self) -> None:
+        """Réduit la fenêtre (elle doit rester ouverte : l'outil passe par elle). Ne lève jamais."""
+        try:
+            page = next(iter(self._pages()), None)
+            if page:
+                fenetre = self._appel("Browser.getWindowForTarget", {"targetId": page["id"]})["windowId"]
+                self._appel("Browser.setWindowBounds", {"windowId": fenetre, "bounds": {"windowState": "minimized"}})
+        except Exception:  # noqa: BLE001
+            pass
+
     def url_courante(self) -> str:
         """Adresse de l'onglet affiché (pour suivre la connexion)."""
         try:
@@ -170,6 +247,30 @@ class NavigateurPilote:
             except subprocess.TimeoutExpired:
                 self.processus.kill()
         self.processus = None
+
+
+# En-têtes que la page fixe elle-même (cookies de session, identité du navigateur).
+_ENTETES_INTERDITS = {"cookie", "user-agent", "host", "content-length", "connection"}
+
+# fetch() dans la page SharePoint : même origine, cookies et réseau du navigateur. Une
+# redirection (vers l'identification) n'est pas suivie : statut 0.
+_SCRIPT_FETCH = """(async () => {
+  const url = %s, methode = %s, entetes = %s, corps64 = %s;
+  // L'onglet n'affiche pas encore la page SharePoint (navigation en cours) : à refaire.
+  if (location.origin !== new URL(url, location.href).origin) return JSON.stringify({pas_prete: true});
+  const options = {method: methode, headers: entetes, credentials: "include", redirect: "manual"};
+  if (corps64 !== null) {
+    const brut = atob(corps64), octets = new Uint8Array(brut.length);
+    for (let i = 0; i < brut.length; i++) octets[i] = brut.charCodeAt(i);
+    options.body = octets;
+  }
+  const r = await fetch(url, options);
+  const octets = new Uint8Array(await r.arrayBuffer());
+  let texte = "";
+  for (let i = 0; i < octets.length; i += 0x8000) texte += String.fromCharCode.apply(null, octets.subarray(i, i + 0x8000));
+  return JSON.stringify({statut: r.type === "opaqueredirect" ? 0 : r.status,
+                         entetes: Object.fromEntries(r.headers.entries()), corps: btoa(texte)});
+})()"""
 
 
 def cookies_pour(cookies: list[dict], hote: str) -> dict[str, str]:
@@ -205,7 +306,8 @@ class _WebSocket:
             if not morceau:
                 raise ConnectionError("poignée de main WebSocket interrompue")
             entete += morceau
-        entete, self._tampon = entete.split(b"\r\n\r\n", 1)
+        entete, reste = entete.split(b"\r\n\r\n", 1)
+        self._tampon = bytearray(reste)
         if b" 101 " not in entete.split(b"\r\n", 1)[0]:
             raise ConnectionError(f"poignée de main WebSocket refusée : {entete[:80]!r}")
         self._id = 0
@@ -241,19 +343,22 @@ class _WebSocket:
             entete += bytes([0x80 | 126]) + struct.pack(">H", n)
         else:
             entete += bytes([0x80 | 127]) + struct.pack(">Q", n)
-        self._socket.sendall(entete + masque + bytes(b ^ masque[i % 4] for i, b in enumerate(donnees)))
+        cle = int.from_bytes((masque * (n // 4 + 1))[:n], "big") if n else 0
+        masque_donnees = (int.from_bytes(donnees, "big") ^ cle).to_bytes(n, "big") if n else b""
+        self._socket.sendall(entete + masque + masque_donnees)
 
     def _lire(self, n: int) -> bytes:
         while len(self._tampon) < n:
-            morceau = self._socket.recv(65536)
+            morceau = self._socket.recv(1 << 20)
             if not morceau:
                 raise ConnectionError("connexion WebSocket fermée")
             self._tampon += morceau
-        donnees, self._tampon = self._tampon[:n], self._tampon[n:]
+        donnees = bytes(self._tampon[:n])
+        del self._tampon[:n]
         return donnees
 
     def _recevoir(self) -> str:
-        message = b""
+        message = bytearray()
         while True:
             octet1, octet2 = self._lire(2)
             fin, code = octet1 & 0x80, octet1 & 0x0F
@@ -274,4 +379,4 @@ class _WebSocket:
             if code in (0x0, 0x1, 0x2):
                 message += donnees
                 if fin:
-                    return message.decode("utf-8")
+                    return bytes(message).decode("utf-8")

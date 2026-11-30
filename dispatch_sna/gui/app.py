@@ -86,6 +86,7 @@ class App(tk.Tk):
         self.minsize(960, 640)
         self.configure(bg=C_BG)
         self.cfg = load_config()
+        sp_rest.configurer_proxy(self.cfg.get("proxy"))
         self._excel_ok = excel_disponible()
         self._ppt_ok = None                  # PowerPoint présent ? vérifié en tâche de fond (import pywin32 lent)
         def verifier_ppt():
@@ -179,6 +180,10 @@ class App(tk.Tk):
         self._src = {}
         self._source_row(cfg, "root", "Racine SharePoint", "Dossier audit_SNA (contient DepXX)")
         self._source_row(cfg, "prod", "Dossier À déposer", "Prod IA/À déposer — dossiers commune de Babayaga")
+        tk.Label(cfg, text="Journal de connexion", bg=C_CARD, fg=C_MUTED, font=(F_BODY,8,"bold")).pack(anchor="w")
+        self.txt_connexion = tk.Text(cfg, height=6, bg="#0a0d14", fg=C_GREEN, font=(F_MONO,9), relief="flat",
+                                     state="disabled", wrap="word", padx=8, pady=4)
+        self.txt_connexion.pack(fill="x", pady=(2,6))
         self._chemins_vus = self._chemins() + (self._mode("prod"), self._mode("root"))
         opt = tk.Frame(cfg, bg=C_CARD); opt.pack(fill="x", pady=(8,0))
         self.var_supp = tk.BooleanVar(value=bool(self.cfg.get("supprimer", True)))
@@ -362,7 +367,8 @@ class App(tk.Tk):
 
         ligne_sp = tk.Frame(bloc, bg=C_CARD)
         ent_lien = entree(ligne_sp, self.cfg.get(cle_lien, ""))
-        btn_connecter = bouton(ligne_sp, "🔗 Se connecter", lambda k=k: self._connecter(k), C_ACCENT, "white", True)
+        ent_lien.config(highlightthickness=2, highlightbackground=C_BORDER2, highlightcolor=C_ACCENT)
+        btn_connecter = bouton(ligne_sp, "🔗 Se connecter", lambda k=k: self._connecter(k), C_GREEN, "#062017", True)
         btn_oublier = bouton(ligne_sp, "🚪 Oublier", lambda k=k: self._oublier(k))
         ent_lien.bind("<Return>", lambda e, k=k: self._connecter(k))
         ent_lien.bind("<FocusOut>", lambda e, k=k: self._maj_source(k))
@@ -438,14 +444,37 @@ class App(tk.Tk):
         elif s["en_cours"]:
             texte, couleur = f"⏳ {s['etape'] or 'connexion au dossier SharePoint…'}", C_ACCENT
         elif connecte:
-            l = sp_cx.analyser_lien(lien)
-            texte, couleur = f"✅ Connecté — {l.hote}\n   {l.chemin}", C_GREEN
+            texte = f"✅ Connecté — SharePoint — connexion par le navigateur\n   {sp_cx.analyser_lien(lien).url}"
+            if sp_cx.par_le_navigateur(lien):
+                texte += ("\n   Accès par le navigateur (le réseau du poste ne laisse pas l'outil joindre SharePoint "
+                          "directement) : laissez sa fenêtre ouverte, elle est réduite")
+            couleur = C_GREEN
         elif s["erreur"]:
             texte, couleur = f"❌ Non connecté — {s['erreur']}", C_RED
         else:
             texte, couleur = ("Collez le lien SharePoint du dossier (barre d'adresse du navigateur), puis "
                               "« 🔗 Se connecter ». Les fichiers seront lus et écrits sur le serveur.", C_MUTED)
         s["lbl"].config(text=texte, fg=couleur)
+        # Champ du lien : encadré vert une fois connecté, rouge en cas d'échec
+        s["lien"].config(highlightbackground=C_GREEN if connecte and self._mode(k) == "sharepoint"
+                         else C_RED if s["erreur"] and not s["en_cours"] else C_BORDER2)
+
+    def _journal_connexion(self, message, couleur=C_GREEN):
+        """Journal de connexion visible dans la carte Configuration (et copié dans le journal Debug)."""
+        if getattr(self, "_derniere_connexion", None) == message:
+            return                                   # pas de répétition de la même ligne
+        self._derniere_connexion = message
+        t = self.txt_connexion
+        tag = f"c{couleur.replace('#', '')}"
+        t.config(state="normal")
+        t.tag_config(tag, foreground=couleur)
+        t.insert(tk.END, message + "\n", tag)
+        lignes = int(t.index("end-1c").split(".")[0])
+        if lignes > 300:
+            t.delete("1.0", f"{lignes - 300}.0")
+        t.see(tk.END)
+        t.config(state="disabled")
+        self._log(message, couleur)
 
     def _reconnexion_demarrage(self):
         """Au lancement : reconnexion silencieuse (sans fenêtre) de chaque lien SharePoint."""
@@ -478,26 +507,31 @@ class App(tk.Tk):
         self._save_cfg()
         s.update(en_cours=True, erreur="", etape="connexion au dossier SharePoint…", relancer=False)
         self._maj_source(k)
-        if not silencieux:
-            self._log(f"🌐 {s['titre']} — connexion à SharePoint : {lien}", C_ACCENT)
-        boite = {}
+        self._journal_connexion(f"🌐 {s['titre']} — connexion à SharePoint : {lien}", C_ACCENT)
+        boite, etapes = {}, []
+
+        def etape(m):                       # appelé depuis le fil de connexion : file, jamais Tkinter
+            s.update(etape=m); etapes.append(m)
 
         def connecter():
             try:
-                sp_cx.connecter_navigateur(lien, on_etape=lambda m: s.update(etape=m), interactif=not silencieux)
+                sp_cx.connecter_navigateur(lien, on_etape=etape, interactif=not silencieux)
                 boite["ok"] = True
             except Exception as e:
                 boite["e"] = e
         threading.Thread(target=connecter, daemon=True).start()
 
         def attendre():
+            while etapes:
+                self._journal_connexion(f"   · {etapes.pop(0)}", C_MUTED)
             if not boite:
                 self._maj_source(k)
                 self.after(250, attendre); return
             s["en_cours"] = False
             e = boite.get("e")
             if e is None:
-                self._log(f"✅ {s['titre']} — SharePoint connecté : {lien}", C_GREEN)
+                self._journal_connexion(f"✅ SharePoint connecté — SharePoint — connexion par le navigateur : {sp_cx.analyser_lien(lien).url}",
+                                        C_GREEN)
                 self._maj_source(k)
                 autre = "prod" if k == "root" else "root"   # même site : connecté dans la foulée, sans fenêtre
                 if (self._mode(autre) == "sharepoint" and self._valeur(autre)
@@ -516,7 +550,10 @@ class App(tk.Tk):
             s["erreur"] = msg
             self._maj_source(k)
             if msg:
-                self._log(f"❌ {s['titre']} — SharePoint : {msg}", C_RED)
+                self._journal_connexion(f"❌ {s['titre']} — SharePoint : {msg}", C_RED)
+            elif silencieux:
+                self._journal_connexion(f"   · {s['titre']} : pas de session gardée — cliquez sur « 🔗 Se connecter »",
+                                        C_MUTED)
             if s["relancer"]:             # clic pendant la vérification silencieuse : on ouvre la fenêtre
                 s["relancer"] = False
                 return self._connecter(k)
@@ -543,7 +580,8 @@ class App(tk.Tk):
             for x in self._src.values(): x["erreur"] = ""
         else:
             sp_cx.oublier_lien(lien); s["erreur"] = ""
-        self._log(f"🚪 Connexion SharePoint oubliée — {s['titre'] if not rep else 'tous les liens'}", C_MUTED)
+        self._journal_connexion(f"🚪 Connexion SharePoint oubliée — {s['titre'] if not rep else 'tous les liens'}",
+                                C_MUTED)
         for x in self._src: self._maj_source(x)
         self._preview(); self._detect_cols()
 

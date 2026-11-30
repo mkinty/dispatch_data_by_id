@@ -171,6 +171,12 @@ def _excel(chemin, lignes):
     wb.save(chemin)
 
 
+@pytest.fixture(autouse=True)
+def _journal_de_connexion_isole(monkeypatch, tmp_path):
+    """Le journal de connexion des tests ne doit pas écraser celui du poste."""
+    monkeypatch.setattr(cx, "fichier_trace", lambda: str(tmp_path / "connexion_sharepoint.log"))
+
+
 @pytest.fixture
 def racine(tmp_path):
     """Bibliothèque « Shared Documents » : Audit/Dep38/38068 et Prod IA/A deposer/38068."""
@@ -577,3 +583,135 @@ def test_ancienne_configuration_migree_en_mode_lien():
     d = _migrer({"root_sp": LIEN_AUDIT, "prod_ia": r"C:\local\A deposer"})
     assert (d["root_mode"], d["root_lien"], d["root_sp"]) == ("sharepoint", LIEN_AUDIT, DEFAULT_CFG["root_sp"])
     assert "prod_mode" not in d and d["prod_ia"] == r"C:\local\A deposer"
+
+
+# ── Navigateur connecté, mais l'API injoignable pour l'outil (poste d'entreprise) ──
+class _NavConnecte(_FauxNavigateur):
+    """Navigateur où la session SharePoint est ouverte d'emblée (authentification automatique)."""
+
+    def __init__(self, url, visible=True, valeur="valide"):
+        super().__init__(url, visible, 1)
+        self.valeur = valeur
+
+    def cookies(self):
+        return [{"name": "FedAuth", "value": self.valeur, "domain": HOTE, "expires": -1},
+                {"name": "rtFa", "value": "secret-rtfa", "domain": ".sharepoint.com", "expires": -1}]
+
+    def url_courante(self):
+        return LIEN_AUDIT
+
+
+def _port_ferme():
+    import socket
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    return port
+
+
+def test_session_presente_mais_api_injoignable_diagnostic_rapide(monkeypatch, tmp_path):
+    """Avant : bloqué jusqu'à 5 min sur « identifiez-vous », sans explication. Maintenant : arrêt
+    en quelques secondes, avec la cause, sans même ouvrir de fenêtre, et un journal de connexion."""
+    import time as _t
+    cx._CLIENTS.clear(); cx._VERIFIES.clear()
+    monkeypatch.setattr(cx, "PATIENCE_S", 1)
+    monkeypatch.setattr(cx, "fichier_trace", lambda: str(tmp_path / "connexion.log"))
+    port = _port_ferme()
+    _FauxNavigateur.lances = []
+    debut = _t.monotonic()
+    with pytest.raises(cx.AccesImpossible) as e:
+        cx.connecter_navigateur(LIEN_AUDIT, fabrique=lambda url, visible=True: _NavConnecte(url, visible),
+                                client_factory=lambda h, c: rest.ClientSharePoint(h, c, base=f"http://127.0.0.1:{port}"),
+                                delai_silencieux_s=10)
+    assert _t.monotonic() - debut < 15
+    assert [n.visible for n in _FauxNavigateur.lances] == [False]          # aucune fenêtre inutile
+    message = str(e.value)
+    assert "n'arrive pas à utiliser cette session" in message and "Proxy utilisé par l'outil" in message
+    assert cx.fichier_trace() in message
+    journal = open(cx.fichier_trace(), encoding="utf-8").read()
+    assert "FedAuth" in journal and "valide" not in journal and "secret-rtfa" not in journal   # noms seulement
+
+
+def test_session_presente_mais_refusee_par_l_api_explique(serveur, monkeypatch, tmp_path):
+    srv, _ = serveur
+    cx._CLIENTS.clear(); cx._VERIFIES.clear()
+    monkeypatch.setattr(cx, "PATIENCE_S", 1)
+    monkeypatch.setattr(cx, "fichier_trace", lambda: str(tmp_path / "connexion.log"))
+    etapes = []
+    with pytest.raises(cx.AccesImpossible) as e:
+        cx.connecter_navigateur(LIEN_AUDIT, on_etape=etapes.append,
+                                fabrique=lambda url, visible=True: _NavConnecte(url, visible, "refusee"),
+                                client_factory=lambda h, c: rest.ClientSharePoint(
+                                    h, c, base=f"http://127.0.0.1:{srv.server_port}"),
+                                delai_silencieux_s=2, delai_s=20)
+    assert "SharePoint refuse la session du navigateur" in str(e.value)
+    assert any("le navigateur est connecté, mais l'outil n'accède pas encore à SharePoint" in m for m in etapes)
+
+
+def test_proxy_configure():
+    try:
+        rest.configurer_proxy("http://proxy.entreprise:8080")
+        assert rest.proxy_utilise().startswith("http://proxy.entreprise:8080")
+    finally:
+        rest.configurer_proxy(None)
+    assert "config_dispatcher" not in rest.proxy_utilise()
+
+
+# ── Accès PAR LE NAVIGATEUR (poste SFR : proxy PAC / inspection SSL) ──
+class _NavRelais(_NavConnecte):
+    """Navigateur connecté dont la page SharePoint peut appeler l'API (son réseau à lui fonctionne),
+    alors que l'outil, lui, ne joint pas SharePoint directement."""
+
+    def __init__(self, url, visible, base):
+        super().__init__(url, visible)
+        self.base, self.ferme, self.requetes = base, False, 0
+
+    def page_sur(self, hote):
+        return {"url": LIEN_AUDIT, "webSocketDebuggerUrl": "ws://page"}
+
+    def requete(self, hote, methode, url, entetes=None, donnees=None, delai_s=60):
+        import urllib.error
+        import urllib.request
+        self.requetes += 1
+        morceaux = urlsplit(url)                         # la page joint SharePoint par SON réseau
+        vraie = self.base + morceaux.path + (f"?{morceaux.query}" if morceaux.query else "")
+        r = urllib.request.Request(vraie, data=donnees, method=methode,
+                                   headers={**(entetes or {}), "Cookie": "FedAuth=valide"})
+        try:
+            with urllib.request.urlopen(r, timeout=delai_s) as rep:
+                return rep.status, rep.read(), dict(rep.headers.items())
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(), dict(exc.headers.items())
+
+    def __exit__(self, *exc):
+        self.ferme = True
+        return False
+
+
+def test_api_injoignable_directement_connexion_par_le_navigateur(serveur, racine, monkeypatch):
+    srv, _ = serveur
+    cx._CLIENTS.clear(); cx._VERIFIES.clear(); cx._NAVIGATEURS.clear()
+    monkeypatch.setattr(cx, "PATIENCE_S", 30)
+    port = _port_ferme()                                  # l'accès direct de l'outil échoue
+    navs, etapes = [], []
+
+    def fabrique(url, visible=True):
+        navs.append(_NavRelais(url, visible, f"http://127.0.0.1:{srv.server_port}"))
+        return navs[-1]
+    try:
+        client = cx.connecter_navigateur(
+            LIEN_AUDIT, on_etape=etapes.append, fabrique=fabrique, delai_silencieux_s=10,
+            client_factory=lambda h, c: rest.ClientSharePoint(h, c, base=f"http://127.0.0.1:{port}"))
+        assert client.transport is not None and cx.par_le_navigateur(LIEN_AUDIT)
+        assert len(navs) == 1 and not navs[0].ferme               # navigateur gardé ouvert (relais)
+        assert any("en passant par le navigateur" in m for m in etapes)
+        assert any("accès par le navigateur" in m for m in etapes)
+        # Les opérations suivantes passent elles aussi par le navigateur
+        cx.enregistrer_client(client, cx.analyser_lien(LIEN_DEPOT).chemin)
+        avant = navs[0].requetes
+        with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+            stats, _ = _ranger(s, [IMM], None, ["Remarque"])
+        assert stats["err"] == 0 and stats["lignes"] == 1 and navs[0].requetes > avant
+        assert load_workbook(_sp(racine, "audit_38068.xlsx")).active["C2"].value == "NOUVELLE"
+        cx.oublier_lien(LIEN_AUDIT); cx.oublier_lien(LIEN_DEPOT)
+        assert navs[0].ferme                                      # « Oublier » ferme le navigateur relais
+    finally:
+        cx.fermer_navigateurs(); cx._CLIENTS.clear(); cx._VERIFIES.clear()
