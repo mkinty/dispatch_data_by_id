@@ -221,27 +221,49 @@ Décocher la case revient à l'ancienne réécriture du fichier (openpyxl).
 `"excel_visible": true` dans `config_dispatcher.json` affiche Excel pendant le
 traitement (diagnostic).
 
+## Identification des PPT : l'ID erreur exact à la fin du nom
+
+En mise à jour par ID imm, **chaque ligne** (ID imm) donne son **ID erreur**, lu dans la colonne « ID erreur » de sa ligne, dans l'Excel Prod IA et dans l'Excel SharePoint. Le PPT de cet ID erreur est **celui dont le nom se termine par `_<ID erreur>.pptx`** (la casse est ignorée, le préfixe est libre). C'est vrai dans Prod IA (sous-dossiers compris) comme dans `DepXX/<commune>/analyse/`.
+
+- **Aucune approximation.** `cas_analyse_73150_088.pptx`, `cas_analyse_73150_88 (1).pptx` ou `cas_analyse_173150_88.pptx` ne sont **pas** le PPT de l'ID erreur `73150_88`. Ils ne sont jamais modifiés à sa place.
+- **Remplacer** : le PPT SharePoint de l'ID erreur reçoit le contenu du PPT Prod IA de ce même ID erreur. Le nom du fichier SharePoint est conservé, et aucun second fichier n'est créé à côté. S'il n'existe pas encore, le PPT Prod IA est déposé sous son propre nom.
+- **Cas refusés.** Rien n'est touché, l'ID passe en attente et la raison est donnée, quand :
+  - plusieurs PPT portent le même ID erreur (dans Prod IA ou dans SharePoint) ;
+  - la cellule « ID erreur » est vide (dans Prod IA et dans SharePoint) ;
+  - l'ID imm est sur plusieurs lignes aux ID erreur différents ;
+  - Prod IA et SharePoint ne donnent pas le même ID erreur pour l'ID imm ;
+  - l'ID erreur appartient à une autre commune ;
+  - plusieurs ID imm du même PPT ont des « Remarque » ou « Lien Street View » différents (un PPT ne porte qu'une analyse).
+- **Nettoyage** : un dossier Prod IA qui contient un PPT ne portant aucun des ID erreur traités est conservé. Cela vaut aussi pour un PPT dont le nom ne permet pas de dire à quel ID il appartient.
+
+Le mode « commune complète » n'est pas concerné : tous les PPT de la commune y sont déposés sous leur nom.
+
 ## Sources SharePoint par lien (connexion avec votre compte)
 
-Les deux champs **Racine SharePoint** et **Dossier À déposer** acceptent, au choix :
+Comme dans audit_validation_finale, **chaque source** (**Racine SharePoint** et **Dossier À déposer**) a sa propre ligne, avec un choix :
 
-- un **dossier local** synchronisé par OneDrive (fonctionnement habituel) ;
-- le **lien SharePoint du dossier**, comme dans audit_validation_finale :
+- **📁 Dossier local (parcourir)** : un dossier synchronisé par OneDrive (fonctionnement habituel), avec les boutons **📁 Parcourir** et **Enregistrer** ;
+- **🌐 Lien SharePoint (version serveur)** : le lien du dossier, avec les boutons **🔗 Se connecter** et **🚪 Oublier**, propres à ce lien. Formats acceptés :
   - l'adresse copiée dans la barre du navigateur, sur le dossier ouvert (`https://…sharepoint.com/sites/…/Audit`, ou `…/Forms/AllItems.aspx?id=…`) ;
   - un lien de partage « au chemin lisible » (`…/:f:/r/sites/…`) ;
   - un chemin WebDAV (`\\…sharepoint.com@SSL\DavWWWRoot\…`).
 
   Un lien de partage opaque (`/:f:/s/…/EaBc…`) ne contient pas le chemin : il est refusé, et l'outil indique la marche à suivre.
 
-On peut mélanger : une source en lien et l'autre en dossier local.
+On peut mélanger : une source en lien et l'autre en dossier local. Sous chaque ligne, un état indique où en est la source : « ✅ Connecté » (avec le site et le dossier), « ❌ Non connecté » (avec la raison), ou « ⚠️ Dossier introuvable ».
 
 **Connexion** (même processus qu'audit_validation_finale) :
 
-1. Collez le lien, puis quittez le champ ou appuyez sur Entrée.
-2. Cliquez sur **🔗 Se connecter à SharePoint**. L'outil essaie d'abord sans fenêtre, au cas où la session du profil dédié serait encore valide. Sinon, une fenêtre **Edge** (ou Chrome) s'ouvre sur le dossier : identifiez-vous normalement, avec votre compte professionnel et la MFA. La fenêtre se ferme dès que la session ouvre le dossier.
-3. Au démarrage suivant, la reconnexion est silencieuse si la session est encore valide.
+1. Choisissez « 🌐 Lien SharePoint » et collez le lien du dossier.
+2. Cliquez sur **🔗 Se connecter** sur **cette ligne** (ou appuyez sur Entrée). L'outil essaie d'abord sans fenêtre, au cas où la session du profil dédié serait encore valide. Sinon, une fenêtre **Edge** (ou Chrome) s'ouvre sur le dossier : identifiez-vous normalement, avec votre compte professionnel et la MFA. La fenêtre se ferme dès que la session ouvre le dossier.
+3. Si l'autre source est un lien du **même site**, elle se connecte dans la foulée, sans nouvelle fenêtre (même session). Une seule fenêtre de navigateur s'ouvre à la fois : les deux lignes partagent le profil dédié.
+4. Au démarrage suivant, chaque lien se reconnecte sans fenêtre si la session est encore valide. Un clic sur « Se connecter » pendant cette vérification n'est plus ignoré : la fenêtre s'ouvre juste après si nécessaire.
 
-L'outil n'enregistre ni mot de passe ni cookie. La session reste dans un profil de navigateur dédié (`%LOCALAPPDATA%\DispatcherSNA\navigateur`), chiffré par Windows. **🚪 Oublier la connexion** efface ce profil.
+Chaque ligne a son propre état de connexion. Un lien en échec (dossier introuvable, par exemple) n'empêche plus l'autre de se connecter. Au lancement, le message indique précisément quelle ligne n'est pas connectée, et pourquoi.
+
+L'outil n'enregistre ni mot de passe ni cookie. La session reste dans un profil de navigateur dédié (`%LOCALAPPDATA%\DispatcherSNA\navigateur`), chiffré par Windows. **🚪 Oublier** propose deux choix : oublier seulement ce lien (la session du site reste, et « Se connecter » sera immédiat), ou oublier aussi la session du navigateur, pour changer de compte (les deux liens sont alors déconnectés).
+
+Une configuration de l'ancienne version, avec un lien collé dans le champ du dossier, est reprise automatiquement en mode « Lien SharePoint ».
 
 **Traitement d'une commune** (`services/sharepoint/sources.py`). La logique de rangement reste la même. Un dossier de travail temporaire reçoit uniquement ce qui sert :
 

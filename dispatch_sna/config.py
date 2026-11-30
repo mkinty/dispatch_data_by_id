@@ -10,6 +10,11 @@ RAPPORTS_DIR = os.path.join(RACINE, "rapports")              # détail CSV des �
 DEFAULT_CFG = {
     "root_sp":  r"C:\Users\u269775\Altice Campus SFR\Swap Adresse - Etude Cible\audit_SNA",
     "prod_ia":  r"C:\Users\u269775\Altice Campus SFR\Swap Adresse - Etude Cible\audit_SNA\Prod IA\À déposer",
+    # Chaque source : « local » (dossier parcouru, OneDrive) ou « sharepoint » (lien + connexion)
+    "root_mode": "local",
+    "root_lien": "",        # lien SharePoint de la racine (mode « sharepoint »)
+    "prod_mode": "local",
+    "prod_lien": "",        # lien SharePoint du dossier « À déposer » (mode « sharepoint »)
     "supprimer": True,   # supprimer le dossier commune de Prod IA après rangement
     "supp_adeposer": True,  # supprimer le dossier "À déposer" entier à la fin
     "mode": "commune",      # "commune" (tout ranger) ou "ids" (lignes des ID erreur)
@@ -25,12 +30,21 @@ DEFAULT_CFG = {
 }
 
 
+def _migrer(d):
+    """Ancienne version : un lien collé directement dans le champ du dossier → mode « sharepoint »."""
+    for cle, mode, lien in (("root_sp", "root_mode", "root_lien"), ("prod_ia", "prod_mode", "prod_lien")):
+        v = str(d.get(cle) or "").strip()
+        if v.lower().startswith(("https://", "http://")):
+            d[lien], d[mode], d[cle] = v, "sharepoint", DEFAULT_CFG[cle]
+    return d
+
+
 def load_config():
     if os.path.isfile(CONFIG_FILE):
         try:
             d = json.load(open(CONFIG_FILE, encoding="utf-8"))
             for k, v in DEFAULT_CFG.items(): d.setdefault(k, v)
-            return d
+            return _migrer(d)
         except: pass
     return dict(DEFAULT_CFG)
 

@@ -106,7 +106,11 @@ def _nettoyer(chemin: str) -> str:
 
 # ── Sessions établies (une par hôte SharePoint) ───────────────────
 _CLIENTS: dict[str, rest.ClientSharePoint] = {}
+_VERIFIES: set[tuple[str, str]] = set()      # (hôte, dossier) ouverts avec succès : connexion PAR LIEN
 _VERROU = threading.Lock()
+# Un seul navigateur à la fois : les deux liens partagent le profil dédié, qu'un second
+# navigateur ne peut pas ouvrir en même temps. La 2e connexion attend, puis réutilise la session.
+_VERROU_NAVIGATEUR = threading.Lock()
 
 
 def client_pour(lien: str) -> rest.ClientSharePoint:
@@ -119,16 +123,32 @@ def client_pour(lien: str) -> rest.ClientSharePoint:
 
 
 def est_connecte(lien: str) -> bool:
+    """Vrai si CE lien a été ouvert avec succès (pas seulement un autre lien du même site)."""
     try:
-        client_pour(lien)
-        return True
-    except (rest.AuthentificationRequise, LienInvalide):
+        l = analyser_lien(lien)
+    except LienInvalide:
         return False
+    with _VERROU:
+        return l.hote in _CLIENTS and (l.hote, l.chemin.casefold()) in _VERIFIES
 
 
-def enregistrer_client(client: rest.ClientSharePoint) -> None:
+def enregistrer_client(client: rest.ClientSharePoint, chemin: str | None = None) -> None:
     with _VERROU:
         _CLIENTS[client.hote] = client
+        if chemin is not None:
+            _VERIFIES.add((client.hote, chemin.casefold()))
+
+
+def oublier_lien(texte: str) -> None:
+    """Oublie la connexion d'UN lien ; la session de son site est gardée si un autre lien l'utilise."""
+    try:
+        l = analyser_lien(texte)
+    except LienInvalide:
+        return
+    with _VERROU:
+        _VERIFIES.discard((l.hote, l.chemin.casefold()))
+        if not any(h == l.hote for h, _c in _VERIFIES):
+            _CLIENTS.pop(l.hote, None)
 
 
 def oublier_connexion() -> None:
@@ -136,6 +156,7 @@ def oublier_connexion() -> None:
     from .navigateur import dossier_profil
     with _VERROU:
         _CLIENTS.clear()
+        _VERIFIES.clear()
     shutil.rmtree(dossier_profil(), ignore_errors=True)
 
 
@@ -152,16 +173,23 @@ def connecter_navigateur(texte, on_etape=None, interactif=True, delai_s=300, del
         rest.AuthentificationRequise (non interactif et aucune session valide).
     """
     lien = analyser_lien(texte)
+    with _VERROU_NAVIGATEUR:
+        return _connecter(lien, on_etape, interactif, delai_s, delai_silencieux_s, fabrique, client_factory)
+
+
+def _connecter(lien, on_etape, interactif, delai_s, delai_silencieux_s, fabrique, client_factory):
     with _VERROU:
         deja = _CLIENTS.get(lien.hote)
-    if deja is not None:                     # même hôte que l'autre source : même session
+    if deja is not None:                     # même site que l'autre lien : même session, sans navigateur
         try:
             deja.verifier(lien.chemin)
+            enregistrer_client(deja, lien.chemin)
             return deja
         except rest.AuthentificationRequise:
             pass
         except FileNotFoundError as exc:
-            raise AccesImpossible(f"connecté à SharePoint, mais le dossier est introuvable : {lien.chemin}") from exc
+            raise AccesImpossible(f"connecté à SharePoint, mais le dossier est introuvable : {lien.chemin} "
+                                  "— vérifiez le lien (il doit ouvrir le dossier dans le navigateur)") from exc
 
     def dire(message):
         if on_etape is not None:
@@ -174,6 +202,7 @@ def connecter_navigateur(texte, on_etape=None, interactif=True, delai_s=300, del
         except rest.AuthentificationRequise:
             return None
         except FileNotFoundError as exc:
+            enregistrer_client(client)       # session valide : gardée pour l'autre lien (sans fenêtre)
             raise AccesImpossible(f"connecté à SharePoint, mais le dossier est introuvable : {lien.chemin} "
                                   "— vérifiez le lien (il doit ouvrir le dossier dans le navigateur)") from exc
         return client
@@ -209,5 +238,5 @@ def connecter_navigateur(texte, on_etape=None, interactif=True, delai_s=300, del
             if client is None:
                 raise AccesImpossible(f"connexion SharePoint non terminée en {delai_s / 60:.0f} min")
             dire("✅ identification réussie — fermeture du navigateur")
-    enregistrer_client(client)
+    enregistrer_client(client, lien.chemin)
     return client

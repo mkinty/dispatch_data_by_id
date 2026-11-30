@@ -34,7 +34,9 @@ from concurrent.futures import ThreadPoolExecutor
 from .. import chemins
 from ..constantes import AUDIT_PREFIX, COL_ID_ERR, COL_ID_IMM, DEP_PREFIX, PPT_FOLDER
 from ..error_ids import nom_ppt
-from ..excel_rows import OngletIntrouvable, cle_de, lire_cellules, lire_entetes, lire_ids_erreur, maj_lignes_excel
+from ..dispatcher import porte_id_erreur
+from ..excel_rows import (OngletIntrouvable, cle_de, lire_cellules, lire_entetes, lire_ids_erreur_detail,
+                          maj_lignes_excel)
 from . import rest
 from .connexion import analyser_lien, client_pour, est_lien
 
@@ -182,19 +184,21 @@ class Chantier:
         if any(f["Name"].lower() == nom_excel.lower() for f in fichiers) and (excel or ppt_mode):
             self.etags[excel_local] = client.telecharger_version(f"{self._dst_serveur}/{nom_excel}", excel_local)
             self.telecharges += 1
-        if ppt_mode != "modifier":
+        if not ppt_mode:
             return
-        # PPT à modifier : nommés par ID erreur, lu dans l'Excel Prod IA puis SharePoint
-        voulus = {nom_ppt(i).lower() for i in ids if cle_de(i) != COL_ID_IMM}
+        # PPT SharePoint des ID erreur concernés (lus sur les lignes des ID imm, Prod IA ET SharePoint),
+        # identifiés par l'ID erreur à la fin de leur nom. Téléchargés avec leur version (ETag) pour
+        # les deux modes : « remplacer » écrase ainsi LE fichier de cet ID erreur (même s'il porte un
+        # autre préfixe), et ranger_ids voit les doublons (plusieurs PPT pour un ID → aucun touché).
+        voulus = {str(i).upper() for i in ids if cle_de(i) != COL_ID_IMM}
         imm = [i for i in ids if cle_de(i) == COL_ID_IMM]
         for chemin in (self._excel_src(), excel_local if os.path.isfile(excel_local) else None):
             if imm and chemin:
                 try:
-                    trouves = lire_ids_erreur(chemin, imm)
+                    trouves = lire_ids_erreur_detail(chemin, imm)
                 except Exception:   # noqa: BLE001 — ranger_ids le signalera
                     trouves = {}
-                voulus |= {nom_ppt(e).lower() for e in trouves.values() if e}
-                imm = [i for i in imm if i.upper() not in trouves]
+                voulus |= {e for valeurs in trouves.values() for e in valeurs}
         if not voulus:
             return
         try:
@@ -202,7 +206,7 @@ class Chantier:
         except FileNotFoundError:
             presents = []
         for f in presents:
-            if f["Name"].lower() in voulus:
+            if any(porte_id_erreur(f["Name"], e) for e in voulus):
                 loc = os.path.join(local, PPT_FOLDER, f["Name"])
                 self.etags[loc] = client.telecharger_version(f"{self._dst_serveur}/{PPT_FOLDER}/{f['Name']}", loc)
                 orig = os.path.join(self.s._travail(), "originaux", self.commune, f["Name"])

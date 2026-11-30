@@ -52,13 +52,19 @@ def cause(raison: str) -> str:
     return re.sub(r"\b\d+\b", "N", t)
 
 
+def _commune_de(identifiant: str) -> str:
+    """Commune d'un ID imm (ID-38068…) ou d'un ID erreur (38068_12)."""
+    from .error_ids import insee_de_id_imm
+    return insee_de_id_imm(identifiant) or str(identifiant).split("_")[0]
+
+
 def regrouper(echecs: dict[str, str]) -> list[dict]:
     """[{"cause", "ids", "communes"}] du plus fréquent au plus rare."""
     groupes: dict[str, dict] = {}
     for i, raison in echecs.items():
         g = groupes.setdefault(cause(raison), {"cause": cause(raison), "ids": [], "communes": []})
         g["ids"].append(i)
-        commune = i.split("_")[0]
+        commune = _commune_de(i)
         if commune not in g["communes"]:
             g["communes"].append(commune)
     return sorted(groupes.values(), key=lambda g: -len(g["ids"]))

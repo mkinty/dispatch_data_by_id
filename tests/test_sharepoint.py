@@ -508,3 +508,72 @@ def test_ppt_local_ouvert_ecrit_en_co_edition_powerpoint(tmp_path):
     assert st["err"] == 0 and st["ppt"] == 1, lignes
     assert pp.appels and pp.appels[0][0] == "modifier"
     assert any("ouvert par Julie" in l and "co-édition PowerPoint" in l for l in lignes)
+
+
+# ── Une connexion PAR LIEN (une ligne et ses boutons par source) ──
+def test_connexion_par_lien_et_oubli_d_un_seul_lien(serveur):
+    srv, _ = serveur
+    cx._CLIENTS.clear(); cx._VERIFIES.clear()
+    try:
+        _connecter(serveur, silencieux=None, visible=1)                 # Racine (LIEN_AUDIT)
+        assert cx.est_connecte(LIEN_AUDIT)
+        assert not cx.est_connecte(LIEN_DEPOT)          # même site, mais CE lien n'est pas encore vérifié
+        _FauxNavigateur.lances = []
+        cx.connecter_navigateur(LIEN_DEPOT, fabrique=lambda *a, **k: pytest.fail("pas de navigateur attendu"))
+        assert cx.est_connecte(LIEN_DEPOT)              # session du site réutilisée, sans fenêtre
+        cx.oublier_lien(LIEN_DEPOT)
+        assert not cx.est_connecte(LIEN_DEPOT) and cx.est_connecte(LIEN_AUDIT)
+        cx.oublier_lien(LIEN_AUDIT)
+        assert not cx._CLIENTS                          # plus aucun lien : session du site oubliée
+    finally:
+        cx._CLIENTS.clear(); cx._VERIFIES.clear()
+
+
+def test_dossier_introuvable_garde_la_session_pour_l_autre_lien(serveur):
+    cx._CLIENTS.clear(); cx._VERIFIES.clear()
+    try:
+        srv, _ = serveur
+        fab = lambda url, visible=True: _FauxNavigateur(url, visible, 1)
+        usine = lambda h, c: rest.ClientSharePoint(h, c, base=f"http://127.0.0.1:{srv.server_port}")
+        with pytest.raises(cx.AccesImpossible):
+            cx.connecter_navigateur(LIEN_DEPOT + "/MAUVAIS", fabrique=fab, client_factory=usine, delai_silencieux_s=1)
+        cx.connecter_navigateur(LIEN_AUDIT, fabrique=lambda *a, **k: pytest.fail("pas de navigateur attendu"))
+        assert cx.est_connecte(LIEN_AUDIT)
+    finally:
+        cx._CLIENTS.clear(); cx._VERIFIES.clear()
+
+
+def test_connexions_simultanees_un_seul_navigateur_a_la_fois(serveur):
+    """Les deux lignes connectées en même temps : le profil du navigateur n'est jamais ouvert deux fois."""
+    srv, _ = serveur
+    cx._CLIENTS.clear(); cx._VERIFIES.clear()
+    ouverts, max_ouverts, verrou = [0], [0], threading.Lock()
+
+    class Nav(_FauxNavigateur):
+        def __enter__(self):
+            with verrou:
+                ouverts[0] += 1; max_ouverts[0] = max(max_ouverts[0], ouverts[0])
+            return self
+
+        def __exit__(self, *e):
+            with verrou:
+                ouverts[0] -= 1
+            return False
+    usine = lambda h, c: rest.ClientSharePoint(h, c, base=f"http://127.0.0.1:{srv.server_port}")
+    try:
+        fils = [threading.Thread(target=cx.connecter_navigateur, args=(l,),
+                                 kwargs={"fabrique": lambda url, visible=True: Nav(url, visible, 2),
+                                         "client_factory": usine, "delai_silencieux_s": 3})
+                for l in (LIEN_AUDIT, LIEN_DEPOT)]
+        for f in fils: f.start()
+        for f in fils: f.join(20)
+        assert max_ouverts[0] == 1 and cx.est_connecte(LIEN_AUDIT) and cx.est_connecte(LIEN_DEPOT)
+    finally:
+        cx._CLIENTS.clear(); cx._VERIFIES.clear()
+
+
+def test_ancienne_configuration_migree_en_mode_lien():
+    from dispatch_sna.config import DEFAULT_CFG, _migrer
+    d = _migrer({"root_sp": LIEN_AUDIT, "prod_ia": r"C:\local\A deposer"})
+    assert (d["root_mode"], d["root_lien"], d["root_sp"]) == ("sharepoint", LIEN_AUDIT, DEFAULT_CFG["root_sp"])
+    assert "prod_mode" not in d and d["prod_ia"] == r"C:\local\A deposer"

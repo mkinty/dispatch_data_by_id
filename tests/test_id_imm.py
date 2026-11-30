@@ -135,7 +135,7 @@ def test_ppt_seuls_sans_aucun_excel_bloquant(tmp_path):
 def test_id_imm_introuvable_en_attente(tmp_path):
     root, src, _ = _arbo(tmp_path)
     st = ranger_ids(str(root), "74143", str(src), ["ID-7414300000ZZ"], "remplacer", True, log, colonnes=[])
-    assert "ID erreur inconnu, PPT introuvable" in st["echecs"]["ID-7414300000ZZ"] and src.exists()
+    assert "ID imm absent de l'Excel" in st["echecs"]["ID-7414300000ZZ"]         and "PPT non identifié" in st["echecs"]["ID-7414300000ZZ"] and src.exists()
 
 
 def test_ppt_seuls_nettoyage_compare_les_id_erreur(tmp_path):

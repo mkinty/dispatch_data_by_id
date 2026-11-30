@@ -68,6 +68,7 @@ def _statut_bloquant(raison):
 
 
 LIGNES_PAR_TOUR = 300        # lignes de journal affichées par rafraîchissement (250 ms)
+LIGNES_TABLEAU_PAR_TOUR = 120  # lignes du tableau insérées / mises à jour par rafraîchissement
 LIGNES_MAX_JOURNAL = 6000    # lignes gardées dans la zone de journal (le fichier garde tout)
 
 SEUIL_COMMUNES_ONEDRIVE_KO = 3   # communes consécutives refusées par OneDrive avant pause, puis arrêt du lot
@@ -86,6 +87,11 @@ class App(tk.Tk):
         self.configure(bg=C_BG)
         self.cfg = load_config()
         self._excel_ok = excel_disponible()
+        self._ppt_ok = None                  # PowerPoint présent ? vérifié en tâche de fond (import pywin32 lent)
+        def verifier_ppt():
+            from ..services.ppt_com import powerpoint_disponible
+            self._ppt_ok = powerpoint_disponible()
+        threading.Thread(target=verifier_ppt, daemon=True).start()
         self._debug_visible = False
         self._t_start = None
         self._logq = []
@@ -168,27 +174,12 @@ class App(tk.Tk):
 
         # CONFIG
         cfg = self._card(root, "Configuration", "⚙️", C_ACCENT,
-                         "Chemins — dossier local (OneDrive) OU lien SharePoint https://… — sauvegardés automatiquement")
-        self._path_row(cfg, "Racine SharePoint", "root_sp", True,
-                       "Dossier audit_SNA (contient DepXX) — ou son lien SharePoint (copiez la barre d'adresse du dossier)")
-        self._path_row(cfg, "Dossier À déposer", "prod_ia", True,
-                       "Prod IA/À déposer — dossiers commune de Babayaga — ou son lien SharePoint")
-        # Connexion SharePoint (sources par lien) : même processus que audit_validation_finale
-        sprow = tk.Frame(cfg, bg=C_CARD); sprow.pack(fill="x", pady=(6,0))
-        self.btn_sp_connecter = tk.Button(sprow, text="🔗 Se connecter à SharePoint", command=self._connecter_sp,
-                                          bg=C_ACCENT, fg="white", font=(F_BODY,9,"bold"), relief="flat",
-                                          cursor="hand2", padx=12, pady=3)
-        self.btn_sp_connecter.pack(side="left")
-        self.btn_sp_oublier = tk.Button(sprow, text="🚪 Oublier la connexion", command=self._oublier_sp,
-                                        bg=C_PANEL2, fg=C_TEXT2, font=(F_BODY,8), relief="flat", cursor="hand2",
-                                        padx=10, pady=3)
-        self.btn_sp_oublier.pack(side="left", padx=(6,0))
-        self.lbl_sp = tk.Label(sprow, text="", bg=C_CARD, fg=C_MUTED, font=(F_BODY,8), justify="left",
-                               wraplength=640, anchor="w")
-        self.lbl_sp.pack(side="left", padx=(10,0), fill="x", expand=True)
-        self._sp_en_cours = False
-        self._chemins_vus = (self.ent_root_sp.get().strip(), self.ent_prod_ia.get().strip())
-        self._maj_sp_ui()
+                         "Pour chaque source : dossier local (parcourir) OU lien SharePoint (se connecter) — "
+                         "sauvegardé automatiquement")
+        self._src = {}
+        self._source_row(cfg, "root", "Racine SharePoint", "Dossier audit_SNA (contient DepXX)")
+        self._source_row(cfg, "prod", "Dossier À déposer", "Prod IA/À déposer — dossiers commune de Babayaga")
+        self._chemins_vus = self._chemins() + (self._mode("prod"), self._mode("root"))
         opt = tk.Frame(cfg, bg=C_CARD); opt.pack(fill="x", pady=(8,0))
         self.var_supp = tk.BooleanVar(value=bool(self.cfg.get("supprimer", True)))
         self._check(opt, "🗑️ Supprimer le dossier de Prod IA après rangement", self.var_supp, self._save_cfg)
@@ -329,108 +320,232 @@ class App(tk.Tk):
         tk.Frame(root, bg=C_BG, height=16).pack(fill="x")
         self.after(300, self._preview)
         self.after(400, self._detect_cols)
-        if self._liens():
-            self.after(500, lambda: self._connecter_sp(interactif=False))
+        self.after(500, self._reconnexion_demarrage)
 
-    def _path_row(self, parent, label, key, is_dir, hint=""):
-        row = tk.Frame(parent, bg=C_CARD); row.pack(fill="x", pady=5)
-        top = tk.Frame(row, bg=C_CARD); top.pack(fill="x")
-        tk.Label(top, text=label, bg=C_CARD, fg=C_TEXT2, font=(F_BODY,9,"bold"),
-                 width=20, anchor="w").pack(side="left")
-        ent = tk.Entry(top, font=(F_BODY,9), bg="#060a12", fg=C_TEXT, insertbackground="white",
-                       relief="flat", bd=6); ent.pack(side="left", fill="x", expand=True, padx=(0,5))
-        if self.cfg.get(key): ent.insert(0, self.cfg[key])
-        def browse():
-            p = filedialog.askdirectory() if is_dir else filedialog.askopenfilename()
-            if p:
-                ent.delete(0,tk.END); ent.insert(0,p); self.cfg[key]=p; save_config(self.cfg)
-                self._on_chemins()
-        tk.Button(top, text="📁", width=3, command=browse, bg=C_PANEL2, fg=C_TEXT2, relief="flat",
-                  cursor="hand2").pack(side="left")
-        if hint: tk.Label(row, text="  "+hint, bg=C_CARD, fg=C_MUTED, font=(F_BODY,8)).pack(anchor="w")
-        # Lien collé ou chemin tapé : pris en compte en quittant le champ ou avec Entrée
-        ent.bind("<FocusOut>", lambda e: self._on_chemins())
-        ent.bind("<Return>", lambda e: self._on_chemins())
-        setattr(self, f"ent_{key}", ent)
+    # ── Sources : dossier local (Parcourir) OU lien SharePoint (Se connecter), comme audit_validation_finale ──
+    _SOURCES = {"root": ("root_sp", "root_mode", "root_lien"), "prod": ("prod_ia", "prod_mode", "prod_lien")}
 
-    # ── Sources SharePoint par lien ──
+    def _source_row(self, parent, k, titre, aide):
+        cle_local, cle_mode, cle_lien = self._SOURCES[k]
+        bloc = tk.Frame(parent, bg=C_CARD); bloc.pack(fill="x", pady=(4,8))
+        tete = tk.Frame(bloc, bg=C_CARD); tete.pack(fill="x")
+        tk.Label(tete, text=titre, bg=C_CARD, fg=C_TEXT2, font=(F_BODY,9,"bold"), width=20,
+                 anchor="w").pack(side="left")
+        var_mode = tk.StringVar(value=self.cfg.get(cle_mode, "local"))
+        for valeur, texte in (("local", "📁 Dossier local (parcourir)"),
+                              ("sharepoint", "🌐 Lien SharePoint (version serveur)")):
+            tk.Radiobutton(tete, text=texte, value=valeur, variable=var_mode,
+                           command=lambda k=k: self._changer_source(k), bg=C_CARD, fg=C_TEXT2,
+                           selectcolor=C_PANEL2, activebackground=C_CARD, activeforeground=C_TEXT,
+                           font=(F_BODY,9), relief="flat", cursor="hand2").pack(side="left", padx=(0,18))
+        tk.Label(bloc, text=f"  {aide}", bg=C_CARD, fg=C_MUTED, font=(F_BODY,8)).pack(anchor="w")
+
+        def entree(ligne, valeur):
+            e = tk.Entry(ligne, font=(F_BODY,9), bg="#060a12", fg=C_TEXT, insertbackground="white",
+                         relief="flat", bd=6)
+            e.pack(side="left", fill="x", expand=True, padx=(0,5))
+            if valeur: e.insert(0, valeur)
+            return e
+
+        def bouton(ligne, texte, commande, fond=C_PANEL2, fg=C_TEXT2, gras=False):
+            b = tk.Button(ligne, text=texte, command=commande, bg=fond, fg=fg, relief="flat", cursor="hand2",
+                          font=(F_BODY,9,"bold" if gras else "normal"), padx=10, pady=2)
+            b.pack(side="left", padx=(0,5))
+            return b
+
+        ligne_local = tk.Frame(bloc, bg=C_CARD)
+        ent_local = entree(ligne_local, self.cfg.get(cle_local, ""))
+        bouton(ligne_local, "📁 Parcourir", lambda k=k: self._parcourir(k))
+        bouton(ligne_local, "Enregistrer", lambda k=k: self._enregistrer(k), C_GREEN, "#062017", True)
+        ent_local.bind("<Return>", lambda e, k=k: self._enregistrer(k))
+        ent_local.bind("<FocusOut>", lambda e: self._on_chemins())
+
+        ligne_sp = tk.Frame(bloc, bg=C_CARD)
+        ent_lien = entree(ligne_sp, self.cfg.get(cle_lien, ""))
+        btn_connecter = bouton(ligne_sp, "🔗 Se connecter", lambda k=k: self._connecter(k), C_ACCENT, "white", True)
+        btn_oublier = bouton(ligne_sp, "🚪 Oublier", lambda k=k: self._oublier(k))
+        ent_lien.bind("<Return>", lambda e, k=k: self._connecter(k))
+        ent_lien.bind("<FocusOut>", lambda e, k=k: self._maj_source(k))
+
+        lbl = tk.Label(bloc, text="", bg=C_CARD, fg=C_MUTED, font=(F_BODY,8), justify="left", anchor="w",
+                       wraplength=900)
+        lbl.pack(fill="x", side="bottom")
+        self._src[k] = {"titre": titre, "mode": var_mode, "ligne_local": ligne_local, "ligne_sp": ligne_sp,
+                        "local": ent_local, "lien": ent_lien, "btn_connecter": btn_connecter,
+                        "btn_oublier": btn_oublier, "lbl": lbl, "en_cours": False, "erreur": "",
+                        "etape": "", "relancer": False}
+        self._changer_source(k, initial=True)
+
+    def _mode(self, k):
+        return self._src[k]["mode"].get()
+
+    def _valeur(self, k):
+        """Ce que la source désigne : le lien SharePoint (mode « sharepoint ») ou le dossier local."""
+        s = self._src[k]
+        return (s["lien"] if self._mode(k) == "sharepoint" else s["local"]).get().strip().strip('"')
+
     def _chemins(self):
-        return self.ent_prod_ia.get().strip(), self.ent_root_sp.get().strip()
+        return self._valeur("prod"), self._valeur("root")
+
     def _liens(self):
-        return [t for t in self._chemins() if sp_cx.est_lien(t)]
+        return [self._valeur(k) for k in ("prod", "root") if self._mode(k) == "sharepoint" and self._valeur(k)]
+
+    def _changer_source(self, k, initial=False):
+        s = self._src[k]
+        sp = self._mode(k) == "sharepoint"
+        (s["ligne_local"] if sp else s["ligne_sp"]).pack_forget()
+        (s["ligne_sp"] if sp else s["ligne_local"]).pack(fill="x", pady=(2,0), before=s["lbl"])
+        self._maj_source(k)
+        if not initial:
+            self._save_cfg(); self._on_chemins()
+            if sp and self._valeur(k) and not sp_cx.est_connecte(self._valeur(k)):
+                self._connecter(k, silencieux=True)
+
+    def _parcourir(self, k):
+        depart = self._src[k]["local"].get().strip()
+        p = filedialog.askdirectory(title=self._src[k]["titre"], initialdir=depart if os.path.isdir(depart) else None)
+        if p:
+            e = self._src[k]["local"]; e.delete(0, tk.END); e.insert(0, os.path.normpath(p))
+            self._enregistrer(k)
+
+    def _enregistrer(self, k):
+        self._save_cfg(); self._maj_source(k); self._on_chemins()
+
     def _on_chemins(self):
-        vus = (self.ent_root_sp.get().strip(), self.ent_prod_ia.get().strip())
+        vus = self._chemins() + (self._mode("prod"), self._mode("root"))
         if vus == getattr(self, "_chemins_vus", None): return
         self._chemins_vus = vus
-        self._save_cfg(); self._maj_sp_ui(); self._preview(); self._detect_cols()
-    def _maj_sp_ui(self, texte=None, couleur=None):
-        if not hasattr(self, "lbl_sp"): return
-        liens = self._liens()
-        actif = "disabled" if self._sp_en_cours else "normal"
-        self.btn_sp_connecter.config(state=actif if liens else "disabled")
-        self.btn_sp_oublier.config(state=actif)
-        if texte is not None:
-            return self.lbl_sp.config(text=texte, fg=couleur or C_AMBER)
-        if not liens:
-            return self.lbl_sp.config(text="Sources locales (dossiers OneDrive) : connexion SharePoint inutile",
-                                      fg=C_MUTED)
-        try:
-            hotes = sorted({sp_cx.analyser_lien(t).hote for t in liens})
-        except sp_cx.LienInvalide as e:
-            self.btn_sp_connecter.config(state="disabled")
-            return self.lbl_sp.config(text=f"⚠️ Lien SharePoint invalide : {e}", fg=C_RED)
-        if all(sp_cx.est_connecte(t) for t in liens):
-            self.lbl_sp.config(text=f"✅ Connecté à SharePoint ({', '.join(hotes)}) avec votre compte — "
-                                    "lecture et écriture par l'API, sans OneDrive", fg=C_GREEN)
+        self._save_cfg()
+        for k in self._src: self._maj_source(k)
+        self._preview(); self._detect_cols()
+
+    def _maj_source(self, k):
+        """Ligne d'état de la source : dossier trouvé / connecté / à connecter / erreur."""
+        s = self._src[k]
+        lien = s["lien"].get().strip()
+        connecte = bool(lien) and sp_cx.est_connecte(lien)
+        s["btn_connecter"].config(state="disabled" if s["en_cours"] else "normal",
+                                  text="🔄 Reconnecter" if connecte else "🔗 Se connecter")
+        s["btn_oublier"].config(state="disabled" if s["en_cours"] or not lien else "normal")
+        if self._mode(k) == "local":
+            d = s["local"].get().strip()
+            if not d:
+                texte, couleur = "Indiquez le dossier (📁 Parcourir), puis « Enregistrer ».", C_AMBER
+            elif os.path.isdir(d):
+                texte, couleur = "Les fichiers sont lus dans ce dossier (copie OneDrive locale le cas échéant).", C_MUTED
+            else:
+                texte, couleur = f"⚠️ Dossier introuvable : {d}", C_AMBER
+        elif s["en_cours"]:
+            texte, couleur = f"⏳ {s['etape'] or 'connexion au dossier SharePoint…'}", C_ACCENT
+        elif connecte:
+            l = sp_cx.analyser_lien(lien)
+            texte, couleur = f"✅ Connecté — {l.hote}\n   {l.chemin}", C_GREEN
+        elif s["erreur"]:
+            texte, couleur = f"❌ Non connecté — {s['erreur']}", C_RED
         else:
-            self.lbl_sp.config(text="🔑 Lien SharePoint : connexion requise → « 🔗 Se connecter » (une fenêtre "
-                                    "Edge s'ouvre pour vous identifier avec votre compte professionnel)", fg=C_AMBER)
-    def _connecter_sp(self, interactif=True):
-        """Connexion par le navigateur, en tâche de fond (jusqu'à 5 min d'identification)."""
-        liens = self._liens()
-        if not liens or self._sp_en_cours: return
-        if interactif and not sp_cx.navigateur_disponible():
+            texte, couleur = ("Collez le lien SharePoint du dossier (barre d'adresse du navigateur), puis "
+                              "« 🔗 Se connecter ». Les fichiers seront lus et écrits sur le serveur.", C_MUTED)
+        s["lbl"].config(text=texte, fg=couleur)
+
+    def _reconnexion_demarrage(self):
+        """Au lancement : reconnexion silencieuse (sans fenêtre) de chaque lien SharePoint."""
+        for k in self._src:
+            if self._mode(k) == "sharepoint" and self._valeur(k):
+                self._connecter(k, silencieux=True)
+
+    def _connecter(self, k, silencieux=False):
+        """Connexion de CE lien (fil de fond). Les deux liens ont chacun leur bouton et leur état ;
+        le second réutilise la session du premier s'ils sont sur le même site."""
+        s = self._src[k]
+        lien = s["lien"].get().strip()
+        try:
+            sp_cx.analyser_lien(lien)
+        except sp_cx.LienInvalide as e:
+            s["erreur"] = f"lien inutilisable : {e}"
+            self._maj_source(k)
+            if not silencieux:
+                messagebox.showwarning("Lien SharePoint", f"{s['titre']} : lien inutilisable ({e}).")
+            return
+        if s["en_cours"]:
+            if not silencieux:           # vérification silencieuse en cours : la fenêtre suivra
+                s["relancer"] = True
+                s["etape"] = "vérification d'une session existante… la fenêtre de connexion s'ouvrira ensuite si besoin"
+                self._maj_source(k)
+            return
+        if not silencieux and not sp_cx.navigateur_disponible():
             return messagebox.showwarning("SharePoint", "Microsoft Edge ou Google Chrome est nécessaire pour "
                                           "se connecter à SharePoint, et n'a pas été trouvé sur ce poste.")
-        self._sp_en_cours = True
-        boite = {"etape": "connexion à SharePoint…"}
+        self._save_cfg()
+        s.update(en_cours=True, erreur="", etape="connexion au dossier SharePoint…", relancer=False)
+        self._maj_source(k)
+        if not silencieux:
+            self._log(f"🌐 {s['titre']} — connexion à SharePoint : {lien}", C_ACCENT)
+        boite = {}
 
         def connecter():
             try:
-                for t in liens:
-                    sp_cx.connecter_navigateur(t, on_etape=lambda m: boite.update(etape=m), interactif=interactif)
+                sp_cx.connecter_navigateur(lien, on_etape=lambda m: s.update(etape=m), interactif=not silencieux)
                 boite["ok"] = True
             except Exception as e:
                 boite["e"] = e
         threading.Thread(target=connecter, daemon=True).start()
 
         def attendre():
-            if "ok" not in boite and "e" not in boite:
-                if interactif: self._maj_sp_ui(f"⏳ {boite['etape']}", C_ACCENT)
+            if not boite:
+                self._maj_source(k)
                 self.after(250, attendre); return
-            self._sp_en_cours = False
+            s["en_cours"] = False
             e = boite.get("e")
             if e is None:
-                self._maj_sp_ui(); self._chemins_vus = None; self._on_chemins()
+                self._log(f"✅ {s['titre']} — SharePoint connecté : {lien}", C_GREEN)
+                self._maj_source(k)
+                autre = "prod" if k == "root" else "root"   # même site : connecté dans la foulée, sans fenêtre
+                if (self._mode(autre) == "sharepoint" and self._valeur(autre)
+                        and not sp_cx.est_connecte(self._valeur(autre)) and not self._src[autre]["en_cours"]):
+                    self._connecter(autre, silencieux=True)
+                self._chemins_vus = None; self._on_chemins()
                 return
-            if not interactif:          # au démarrage : silencieux, l'utilisateur cliquera
-                return self._maj_sp_ui()
             if isinstance(e, NavigateurFerme):
                 msg = "fenêtre fermée avant la fin de l'identification — recliquez sur « 🔗 Se connecter »"
             elif isinstance(e, NavigateurIndisponible):
                 msg = f"navigateur indisponible : {e}"
+            elif silencieux and isinstance(e, sp_rest.AuthentificationRequise):
+                msg = ""                  # pas de session gardée : l'utilisateur cliquera
             else:
-                msg = str(e)
-            self._maj_sp_ui(f"❌ Connexion SharePoint impossible : {msg}", C_RED)
-            if isinstance(e, sp_rest.TelechargementInterdit):
-                messagebox.showwarning("SharePoint", sp_rest.TelechargementInterdit.EXPLICATION)
+                msg = str(e).splitlines()[0] if str(e) else type(e).__name__
+            s["erreur"] = msg
+            self._maj_source(k)
+            if msg:
+                self._log(f"❌ {s['titre']} — SharePoint : {msg}", C_RED)
+            if s["relancer"]:             # clic pendant la vérification silencieuse : on ouvre la fenêtre
+                s["relancer"] = False
+                return self._connecter(k)
+            if not silencieux:
+                if isinstance(e, sp_rest.TelechargementInterdit):
+                    messagebox.showwarning("SharePoint", sp_rest.TelechargementInterdit.EXPLICATION)
+                else:
+                    messagebox.showerror("Connexion SharePoint", f"{s['titre']} :\n\n{e}")
         self.after(250, attendre)
-    def _oublier_sp(self):
-        if not messagebox.askyesno("SharePoint", "Oublier la connexion SharePoint de l'outil ?\n\n"
-                                   "La session du navigateur dédié est effacée : il faudra vous identifier "
-                                   "à nouveau. Votre navigateur habituel n'est pas concerné."):
-            return
-        sp_cx.oublier_connexion(); self._maj_sp_ui(); self._preview()
+
+    def _oublier(self, k):
+        s = self._src[k]
+        lien = s["lien"].get().strip()
+        rep = messagebox.askyesnocancel(
+            "Oublier la connexion",
+            f"Oublier la connexion SharePoint de « {s['titre']} » ?\n\n"
+            "• Oui : oublier aussi la session du navigateur de l'outil (pour changer de compte) — il "
+            "faudra vous identifier de nouveau, pour les deux liens.\n"
+            "• Non : oublier seulement ce lien (la session reste : « Se connecter » sera immédiat).\n"
+            "Votre navigateur habituel n'est pas concerné.")
+        if rep is None: return
+        if rep:
+            sp_cx.oublier_connexion()
+            for x in self._src.values(): x["erreur"] = ""
+        else:
+            sp_cx.oublier_lien(lien); s["erreur"] = ""
+        self._log(f"🚪 Connexion SharePoint oubliée — {s['titre'] if not rep else 'tous les liens'}", C_MUTED)
+        for x in self._src: self._maj_source(x)
+        self._preview(); self._detect_cols()
 
     def _check(self, parent, text, var, command):
         cb = tk.Checkbutton(parent, text=f"  {text}", variable=var, bg=C_CARD, fg=C_TEXT2, selectcolor=C_PANEL2,
@@ -495,7 +610,7 @@ class App(tk.Tk):
     def _detect_cols(self):
         """Lit les en-têtes en tâche de fond (OneDrive peut devoir télécharger le fichier)."""
         self._save_cfg()
-        prod, root = self.ent_prod_ia.get().strip(), self.ent_root_sp.get().strip()
+        prod, root = self._chemins()
         self.lbl_cols.config(text="  🔍 Détection des colonnes…", fg=C_AMBER)
         res = {}
         threading.Thread(target=lambda: res.update(r=detecter_colonnes_sources(prod, root)), daemon=True).start()
@@ -506,8 +621,8 @@ class App(tk.Tk):
     def _choisir_fichier_cols(self):
         """Repli manuel : lire les colonnes d'un Excel audit choisi par l'utilisateur."""
         f = filedialog.askopenfilename(title="Excel audit dont lire les colonnes",
-                                       initialdir=(None if sp_cx.est_lien(self.ent_prod_ia.get())
-                                                   else self.ent_prod_ia.get().strip() or None),
+                                       initialdir=(None if self._mode("prod") == "sharepoint"
+                                                   else self._valeur("prod") or None),
                                        filetypes=[("Excel", "*.xlsx")])
         if not f: return
         try:
@@ -620,11 +735,12 @@ class App(tk.Tk):
     def _set_hdr(self, txt, col):
         self.hdr_state.config(text=f"●  {txt}", fg=col); self.update_idletasks()
     def _save_cfg(self):
-        for key in ["root_sp","prod_ia"]:
-            ent = getattr(self, f"ent_{key}", None)
-            if ent:
-                v=ent.get().strip()
-                if v: self.cfg[key]=v
+        for k, (cle_local, cle_mode, cle_lien) in self._SOURCES.items():
+            src = getattr(self, "_src", {}).get(k)
+            if src:
+                self.cfg[cle_mode] = src["mode"].get()
+                if src["local"].get().strip(): self.cfg[cle_local] = src["local"].get().strip()
+                self.cfg[cle_lien] = src["lien"].get().strip()
         self.cfg["supprimer"]=bool(self.var_supp.get())
         if hasattr(self, "var_mode"):
             self.cfg["mode"]=self.var_mode.get()
@@ -639,7 +755,7 @@ class App(tk.Tk):
                                         + [c for c in anciens if c not in self._col_vars])
         save_config(self.cfg)
     def _open_prod(self):
-        d=self.ent_prod_ia.get().strip()
+        d=self._valeur("prod")
         if sp_cx.est_lien(d):
             import webbrowser
             try: return webbrowser.open(sp_cx.analyser_lien(d).url)
@@ -699,7 +815,9 @@ class App(tk.Tk):
         if "gpos" in st and "gmax" in st:
             self.progress.config(maximum=st["gmax"], value=st["gpos"])
         lignes = st.get("_lignes") or []
-        while lignes:                            # dans l'ordre, sans en perdre (cf. _EtatPartage)
+        n_lignes = 0
+        while lignes and n_lignes < LIGNES_TABLEAU_PAR_TOUR:   # dans l'ordre, sans en perdre, par paquets
+            n_lignes += 1
             cle, valeur = lignes.pop(0)
             if cle == "row_insert":
                 commune = valeur
@@ -719,7 +837,7 @@ class App(tk.Tk):
         if "stats" in st:
             for k,v in st["stats"].items():
                 if k in self._stat_vars: self._stat_vars[k].set(str(v))
-        if st.get("done") and not self._logq:          # bilan affiché seulement une fois le journal à jour
+        if st.get("done") and not self._logq and not st.get("_lignes"):   # bilan une fois journal ET tableau à jour
             self._finish(st.pop("done")); self._running=False; return
         if self._running:
             self.after(250, self._poll)
@@ -732,7 +850,7 @@ class App(tk.Tk):
         if self._running: return
         self._save_cfg()
         demande = dict(par_ids=self._by_ids(), texte=self.txt_ids.get("1.0", "end") if self._by_ids() else "",
-                       prod=self.ent_prod_ia.get().strip(), root=self.ent_root_sp.get().strip())
+                       prod=self._valeur("prod"), root=self._valeur("root"))
         self._apercu_gen = gen = getattr(self, "_apercu_gen", 0) + 1
         boite = {}
 
@@ -786,21 +904,23 @@ class App(tk.Tk):
     # ── Lancer le rangement ──
     def _run(self):
         self._save_cfg()
-        root_sp = self.ent_root_sp.get().strip()
-        prod_ia = self.ent_prod_ia.get().strip()
+        root_sp, prod_ia = self._valeur("root"), self._valeur("prod")
         supprimer = bool(self.var_supp.get())
-        for texte, nom in ((root_sp, "Racine SharePoint"), (prod_ia, "Dossier À déposer")):
-            if sp_cx.est_lien(texte):
-                try:
-                    sp_cx.analyser_lien(texte)
-                except sp_cx.LienInvalide as e:
-                    messagebox.showwarning("Erreur", f"{nom} : lien SharePoint invalide ({e})."); return
+        for k in ("root", "prod"):
+            nom, texte = self._src[k]["titre"], self._valeur(k)
+            if self._mode(k) == "sharepoint":
+                if not texte:
+                    messagebox.showwarning("Lien SharePoint", f"« {nom} » : collez le lien SharePoint du dossier, "
+                                           "puis « 🔗 Se connecter » sur cette ligne."); return
                 if not sp_cx.est_connecte(texte):
+                    etat = self._src[k]
+                    raison = ("connexion en cours, patientez" if etat["en_cours"]
+                              else f"dernière tentative : {etat['erreur']}" if etat["erreur"] else "non connecté")
                     messagebox.showwarning("Connexion SharePoint requise",
-                        f"{nom} est un lien SharePoint : cliquez d'abord sur « 🔗 Se connecter à SharePoint » "
-                        "et identifiez-vous dans la fenêtre du navigateur."); return
+                        f"« {nom} » n'est pas connecté ({raison}).\n\nCliquez sur « 🔗 Se connecter » sur la "
+                        f"ligne « {nom} » et identifiez-vous dans la fenêtre du navigateur."); return
             elif not os.path.isdir(texte):
-                messagebox.showwarning("Erreur", f"{nom} introuvable."); return
+                messagebox.showwarning("Erreur", f"« {nom} » : dossier introuvable.\n{texte or '(vide)'}"); return
         if self._by_ids():
             return self._run_ids(root_sp, prod_ia, supprimer)
 
@@ -924,9 +1044,8 @@ class App(tk.Tk):
                    "modifier":  "PPT → Analyse et Lien Street View modifiés (colonnes Remarque / Lien Street View)",
                    None:        "PPT → non traités"}[ppt_mode]
         if ppt_mode:
-            from ..services.ppt_com import powerpoint_disponible
             ppt_txt += (" ; PPT ouvert par quelqu'un → co-édition PowerPoint (zones seules, ou diapositives)"
-                        if powerpoint_disponible() else " ; PPT ouvert par quelqu'un → en attente (PowerPoint absent)")
+                        if self._ppt_ok is not False else " ; PPT ouvert par quelqu'un → en attente (PowerPoint absent)")
         colonnes = self._colonnes_maj()
         if colonnes is None and ppt_mode is not None:
             # Les PPT n'ont pas besoin des colonnes : on peut les traiter sans toucher à l'Excel
@@ -1274,5 +1393,5 @@ class App(tk.Tk):
             corps = (f"✅ {tot['communes']} commune(s) rangée(s) en {self._fmt(el)}\n\n"
                      f"Excel remplacés : {tot['excel']}\nPPT déposés : {tot['ppt']}\n")
         messagebox.showinfo("Terminé", corps + f"Erreurs : {tot['err']}\n\n"
-                            + ("Fichiers écrits directement sur SharePoint." if sp_cx.est_lien(self.ent_root_sp.get())
+                            + ("Fichiers écrits directement sur SharePoint." if self._mode("root") == "sharepoint"
                                else "OneDrive synchronise vers SharePoint."))

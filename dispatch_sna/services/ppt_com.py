@@ -340,10 +340,12 @@ class PowerPointALaDemande:
     """PowerPoint démarré au premier PPT ouvert par quelqu'un (un seul essai par lot)."""
 
     def __init__(self, fabrique=SessionPowerPoint):
-        self._fabrique = fabrique if powerpoint_disponible() or fabrique is not SessionPowerPoint else None
+        # Présence de PowerPoint vérifiée au premier besoin seulement : l'import de pywin32 est lent
+        # et figerait brièvement l'interface au lancement de chaque lot.
+        self._fabrique = fabrique
         self.session = None
         self._essaye = False
-        self.raison = "" if self._fabrique else "PowerPoint / pywin32 introuvables sur ce poste"
+        self.raison = ""
 
     def __enter__(self):
         return self
@@ -365,6 +367,9 @@ class PowerPointALaDemande:
         if self._fabrique is None or self._essaye:
             return False
         self._essaye = True
+        if self._fabrique is SessionPowerPoint and not powerpoint_disponible():
+            self.raison = "PowerPoint / pywin32 introuvables sur ce poste"
+            return False
         try:
             s = self._fabrique()
             s.__enter__()

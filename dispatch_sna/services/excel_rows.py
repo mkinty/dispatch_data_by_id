@@ -263,6 +263,24 @@ def lire_ids_erreur(chemin: str, ids) -> dict[str, str]:
     return {i: e for i, rangs in idx.items() if (e := _id_erreur_de(ws, h, rangs))}
 
 
+def lire_ids_erreur_detail(chemin: str, ids) -> dict[str, list[str]]:
+    """{ID imm → ID erreur DISTINCTS de toutes ses lignes} ; liste vide = ID imm présent mais cellule
+    « ID erreur » vide ; ID imm absent du fichier = non listé. Sert à identifier les PPT sans ambiguïté."""
+    wb = load_workbook(chemin, read_only=False)
+    ws = trouver_onglet(wb)
+    h = _entetes(ws)
+    res = {}
+    for i, rangs in _index_cles(ws, h, ids, "").items():
+        valeurs = []
+        if COL_ID_ERR in h:
+            for r in rangs:
+                v = _norm(ws.cell(r, h[COL_ID_ERR]).value)
+                if v and v not in valeurs:
+                    valeurs.append(v)
+        res[i] = valeurs
+    return res
+
+
 
 
 @dataclass

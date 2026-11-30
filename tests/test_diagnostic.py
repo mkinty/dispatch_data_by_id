@@ -42,25 +42,40 @@ def test_ppt_dans_un_sous_dossier_est_utilise(tmp_path):
 def test_ppt_casse_differente_est_utilise(tmp_path):
     src = tmp_path / "74143"; src.mkdir()
     ppt_babayaga(src / "CAS_ANALYSE_74143_1.PPTX")
-    chemin, _ = trouver_ppt(str(src), "cas_analyse_74143_1.pptx")
+    chemin, _ = trouver_ppt(str(src), "74143_1")
     assert chemin and os.path.samefile(chemin, src / "CAS_ANALYSE_74143_1.PPTX")
 
 
 def test_ppt_casse_differente_dans_un_sous_dossier(tmp_path):
     src = tmp_path / "74143"; (src / "Exports").mkdir(parents=True)
     ppt_babayaga(src / "Exports" / "CAS_ANALYSE_74143_1.PPTX")
-    chemin, info = trouver_ppt(str(src), "cas_analyse_74143_1.pptx")
+    chemin, info = trouver_ppt(str(src), "74143_1")
     assert chemin and chemin.endswith("CAS_ANALYSE_74143_1.PPTX") and "Exports" in info
 
 
-def test_ppt_nom_proche_signale_mais_pas_utilise(tmp_path):
+def test_ppt_identifie_par_l_id_erreur_en_fin_de_nom_quel_que_soit_le_prefixe(tmp_path):
     src = tmp_path / "73150"; src.mkdir()
-    for nom in ("cas_analyse_73150_088.pptx", "cas_analyse_73150_88 (1).pptx", "cas_analyse_73150_9.pptx"):
+    ppt_babayaga(src / "analyse_v2_73150_88.pptx")
+    ppt_babayaga(src / "cas_analyse_73150_8.pptx")          # autre ID erreur : jamais confondu
+    chemin, info = trouver_ppt(str(src), "73150_88")
+    assert chemin.endswith("analyse_v2_73150_88.pptx") and "analyse_v2_73150_88" in info
+
+
+def test_aucune_approximation_sur_le_nom(tmp_path):
+    """Zéros en tête, « (1) », autre numéro : ce ne sont PAS le PPT de l'ID erreur 73150_88."""
+    src = tmp_path / "73150"; src.mkdir()
+    for nom in ("cas_analyse_73150_088.pptx", "cas_analyse_73150_88 (1).pptx", "cas_analyse_173150_88.pptx",
+                "cas_analyse_73150_881.pptx", "cas_analyse_73150_9.pptx"):
         ppt_babayaga(src / nom)
-    chemin, info = trouver_ppt(str(src), "cas_analyse_73150_88.pptx")
-    assert chemin is None
-    assert "nom proche" in info and "cas_analyse_73150_088.pptx" in info and "(1)" in info
-    assert "cas_analyse_73150_9" not in info
+    chemin, info = trouver_ppt(str(src), "73150_88")
+    assert chemin is None and "« _73150_88.pptx »" in info and "5 autre(s) PPT" in info
+
+
+def test_plusieurs_ppt_pour_le_meme_id_erreur_aucun_n_est_utilise(tmp_path):
+    src = tmp_path / "73150"; (src / "vieux").mkdir(parents=True)
+    ppt_babayaga(src / "cas_analyse_73150_88.pptx"); ppt_babayaga(src / "vieux" / "ancien_73150_88.pptx")
+    chemin, info = trouver_ppt(str(src), "73150_88")
+    assert chemin is None and "plusieurs PPT portent l'ID erreur 73150_88" in info
 
 
 def test_ppt_absent_liste_le_contenu_et_sharepoint(tmp_path):
@@ -68,7 +83,7 @@ def test_ppt_absent_liste_le_contenu_et_sharepoint(tmp_path):
     for n in (1, 2, 3, 4):
         ppt_babayaga(src / f"cas_analyse_73150_{n}.pptx")
     deja = tmp_path / "cas_analyse_73150_88.pptx"; deja.write_bytes(b"x")
-    chemin, info = trouver_ppt(str(src), "cas_analyse_73150_88.pptx", str(deja))
+    chemin, info = trouver_ppt(str(src), "73150_88", str(deja))
     assert chemin is None
     assert "le dossier contient 4 autre(s) PPT (cas_analyse_73150_1.pptx" in info and "…" in info
     assert "existe déjà dans SharePoint" in info
@@ -76,8 +91,8 @@ def test_ppt_absent_liste_le_contenu_et_sharepoint(tmp_path):
 
 def test_dossier_sans_ppt(tmp_path):
     src = tmp_path / "73150"; src.mkdir(); (src / "audit_73150.xlsx").write_bytes(b"x")
-    assert trouver_ppt(str(src), "cas_analyse_73150_88.pptx") == \
-        (None, "le dossier ne contient aucun PPT (1 autre(s) fichier(s))")
+    chemin, info = trouver_ppt(str(src), "73150_88")
+    assert chemin is None and "le dossier ne contient aucun PPT (1 autre(s) fichier(s))" in info
 
 
 # ── Bilan regroupé et rapport CSV ─────────────────────────────────

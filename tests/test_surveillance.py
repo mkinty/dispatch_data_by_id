@@ -80,7 +80,9 @@ def test_ppt_seuls_ppt_d_autres_id_conserve_le_dossier(tmp_path):
 def test_ppt_seuls_erreur_ppt_conserve_le_dossier(tmp_path):
     root, src, _ = _arbo(tmp_path, ["74143_1"], [])                     # PPT absent de Prod IA
     st = ranger_ids(str(root), "74143", str(src), ["74143_1"], "remplacer", True, log, colonnes=[])
-    assert st["echecs"] == {"74143_1": "PPT absent de Prod IA — le dossier ne contient aucun PPT (1 autre(s) fichier(s)) ; un PPT existe déjà dans SharePoint pour cet ID (peut-être déjà livré)"}
+    raison = st["echecs"]["74143_1"]
+    assert "PPT de l'ID erreur 74143_1 non trouvé dans Prod IA" in raison and "« _74143_1.pptx »" in raison
+    assert "le dossier ne contient aucun PPT (1 autre(s) fichier(s))" in raison and "existe déjà dans SharePoint" in raison
     assert src.exists()
 
 

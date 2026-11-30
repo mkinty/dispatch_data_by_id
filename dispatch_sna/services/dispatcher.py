@@ -9,7 +9,7 @@ from .constantes import (AUDIT_PREFIX, PPT_FOLDER, PPT_PREFIX, COL_ID_IMM, COL_R
 from .chemins import get_dep, onedrive_pin, copier_remplacer
 from .error_ids import nom_ppt
 from .ecriture import proprietaire_verrou
-from .excel_rows import (cle_de, est_onglet_audit, lire_ids_erreur, lire_lignes, maj_lignes_excel,
+from .excel_rows import (cle_de, est_onglet_audit, lire_ids_erreur_detail, lire_lignes, maj_lignes_excel,
                          retirer_filtres_fichier)
 from .fichiers_cloud import ErreurOneDrive
 from .onedrive import url_sharepoint
@@ -165,30 +165,50 @@ def _journal_affichage(a, fichier, log_fn):
         log_fn(f"    ⚠️ {fichier} : affichage non rétabli ({e}) — sans effet sur la recherche des ID", LOG_WARN)
 
 
-def _groupes_ppt(ids, id_erreur, excel_src, excel_dst, commune, dep, nom_dst, stats, echec, log_fn):
+def _groupes_ppt(ids, excel_src, excel_dst, commune, dep, nom_dst, stats, echec, log_fn):
     """{ID erreur → [ID saisis]} : le PPT à traiter et les ID imm qu'il concerne.
 
-    ID erreur d'un ID imm : celui déjà lu à l'étape Excel, sinon lu dans l'Excel Prod IA, sinon
-    dans l'Excel SharePoint (PPT seuls). Un ID erreur (ancien mode) est son propre PPT."""
-    manquants = [i for i in ids if cle_de(i) == COL_ID_IMM and not id_erreur.get(i.upper())]
-    for chemin, ou in ((excel_src, f"Prod IA/{commune}"), (excel_dst, f"{dep}/{commune}/{nom_dst}")):
-        if not manquants or not chemin or not os.path.isfile(chemin):
+    L'ID erreur de chaque ID imm est lu dans la colonne « ID erreur » de SA ligne, dans l'Excel
+    Prod IA et dans l'Excel SharePoint. Le PPT n'est traité que si cet ID erreur est certain :
+    - ID imm absent des deux Excel, ou cellule « ID erreur » vide        → non traité, expliqué ;
+    - ID imm sur plusieurs lignes portant des ID erreur différents       → non traité (ambigu) ;
+    - Prod IA et SharePoint en désaccord sur l'ID erreur de cet ID imm   → non traité (ambigu) ;
+    - ID erreur d'une autre commune que celle de l'ID imm                → non traité.
+    Un ID erreur saisi directement (ancien mode) est son propre identifiant."""
+    imm = [i for i in ids if cle_de(i) == COL_ID_IMM]
+    lus = {"prod": {}, "sp": {}}
+    for cote, chemin, ou in (("prod", excel_src, f"Prod IA/{commune}"), ("sp", excel_dst, f"{dep}/{commune}/{nom_dst}")):
+        if not imm or not chemin or not os.path.isfile(chemin):
             continue
         try:
-            id_erreur = {**id_erreur, **lire_ids_erreur(chemin, manquants)}
+            lus[cote] = lire_ids_erreur_detail(chemin, imm)
         except Exception as e:
             log_fn(f"    ⚠️ ID erreur des ID imm non lus dans {ou} : {e}", LOG_WARN)
-        manquants = [i for i in manquants if not id_erreur.get(i.upper())]
-    groupes = {}
+    groupes, refus = {}, {}
     for i in ids:
-        e = i.upper() if cle_de(i) != COL_ID_IMM else id_erreur.get(i.upper(), "")
-        if e:
-            groupes.setdefault(e, []).append(i)
-    if manquants:
-        stats["err"] += len(manquants)
-        echec(manquants, "ID imm absent de l'Excel (Prod IA et SharePoint) : ID erreur inconnu, PPT introuvable")
-        log_fn(f"    ⚠️ {len(manquants)} ID imm introuvable(s) dans l'Excel, PPT non traité(s) : "
-               f"{', '.join(manquants[:6])}{' …' if len(manquants) > 6 else ''}", LOG_WARN)
+        if cle_de(i) != COL_ID_IMM:
+            groupes.setdefault(i.upper(), []).append(i)
+            continue
+        p, s = lus["prod"].get(i.upper()), lus["sp"].get(i.upper())
+        valeurs = p or s or []          # Prod IA d'abord ; SharePoint si la cellule Prod IA est vide
+        if p is None and s is None:
+            raison = "ID imm absent de l'Excel (Prod IA et SharePoint) : ID erreur inconnu"
+        elif not valeurs:
+            raison = "cellule « ID erreur » vide sur la ligne de cet ID imm (Prod IA et SharePoint)"
+        elif len(valeurs) > 1:
+            raison = f"ID imm présent sur plusieurs lignes aux ID erreur différents ({', '.join(valeurs)})"
+        elif p and s and set(p) != set(s):
+            raison = f"ID erreur différent entre Prod IA ({', '.join(p)}) et SharePoint ({', '.join(s)})"
+        elif _ID_ERREUR.fullmatch(valeurs[0]) and valeurs[0].split("_")[0] != commune.upper():
+            raison = f"ID erreur {valeurs[0]} d'une autre commune que {commune}"
+        else:
+            groupes.setdefault(valeurs[0], []).append(i)
+            continue
+        refus.setdefault(raison, []).append(i)
+    for raison, liste in refus.items():
+        stats["err"] += len(liste)
+        echec(liste, f"{raison} — PPT non identifié, non traité")
+        log_fn(f"    ⚠️ {raison} → PPT non traité : {', '.join(liste[:6])}{' …' if len(liste) > 6 else ''}", LOG_WARN)
     partages = {e: g for e, g in groupes.items() if len(g) > 1}
     if partages:
         log_fn(f"    ℹ️ {sum(len(g) for g in partages.values())} ID imm partagent {len(partages)} PPT "
@@ -196,54 +216,69 @@ def _groupes_ppt(ids, id_erreur, excel_src, excel_dst, commune, dep, nom_dst, st
     return groupes
 
 
-def _cle_ppt(nom: str) -> str:
-    """Nom de PPT normalisé pour repérer les quasi-doublons : casse, espaces, « (1) »,
-    zéros en tête du numéro (cas_analyse_73150_088 ≈ cas_analyse_73150_88)."""
-    base = re.sub(r"\s*\(\d+\)", "", os.path.splitext(nom)[0]).casefold().replace(" ", "")
-    return re.sub(r"_0+(\d)", r"_\1", base)
+# ── Identification d'un PPT : l'ID erreur EXACT à la fin de son nom ─────
+# Un PPT est « celui de l'ID erreur 73150_88 » si et seulement si son nom se termine par
+# « _73150_88.pptx » (ou s'appelle « 73150_88.pptx ») — casse ignorée. Aucune approximation :
+# cas_analyse_73150_088.pptx ou cas_analyse_73150_88 (1).pptx NE sont PAS l'ID erreur 73150_88.
+_ID_ERREUR = re.compile(r"(?:2[AB]|\d{2})\d{3}_\d+", re.I)
 
 
-def trouver_ppt(dossier_src, nom, dst=None):
-    """Cherche le PPT `nom` dans le dossier commune de Prod IA.
+def porte_id_erreur(nom: str, id_err: str) -> bool:
+    n, e = os.path.basename(nom).upper(), str(id_err).strip().upper()
+    if not e or n.startswith("~$") or not n.endswith(".PPTX"):
+        return False
+    return n == f"{e}.PPTX" or n.endswith(f"_{e}.PPTX")
 
-    Retourne (chemin, info) : chemin = fichier à utiliser (nom exact, ou même nom à la casse
-    près, éventuellement dans un sous-dossier) ou None ; info = explication pour le journal
-    (où il a été trouvé, ou ce que contient le dossier quand il est absent)."""
-    exact = os.path.join(dossier_src, nom)
-    if os.path.isfile(exact):
-        return exact, ""
-    ppts, autres, proches = [], 0, []
+
+def ppt_de_id(dossier, id_err) -> list[str]:
+    """Noms des PPT d'un dossier (sans ses sous-dossiers) qui portent cet ID erreur."""
+    if not dossier or not os.path.isdir(dossier):
+        return []
+    return sorted(f for f in os.listdir(dossier) if porte_id_erreur(f, id_err))
+
+
+def trouver_ppt(dossier_src, id_err, dst=None):
+    """Le PPT de l'ID erreur `id_err` dans le dossier commune de Prod IA (sous-dossiers compris).
+
+    Retourne (chemin, info) : chemin = l'UNIQUE PPT dont le nom se termine par « _<ID erreur>.pptx »,
+    ou None (aucun, ou plusieurs : ambigu, aucun n'est utilisé) ; info = explication pour le journal."""
+    trouves, ppts, autres = [], [], 0
     for racine, _dossiers, fichiers in os.walk(dossier_src):
         for f in fichiers:
-            if f.casefold() == nom.casefold():
-                rel = os.path.relpath(os.path.join(racine, f), dossier_src)
-                return os.path.join(racine, f), f"trouvé sous le nom « {rel} »"
-            if f.lower().endswith(".pptx"):
+            if porte_id_erreur(f, id_err):
+                trouves.append(os.path.relpath(os.path.join(racine, f), dossier_src))
+            elif f.lower().endswith(".pptx") and not f.startswith("~$"):
                 ppts.append(f)
-                if _cle_ppt(f) == _cle_ppt(nom):
-                    proches.append(os.path.relpath(os.path.join(racine, f), dossier_src))
             else:
                 autres += 1
-    if proches:
-        info = f"nom proche présent, non utilisé par prudence : {', '.join(proches[:3])} (renommez-le en {nom})"
-    elif not ppts:
-        info = f"le dossier ne contient aucun PPT ({autres} autre(s) fichier(s))"
+    if len(trouves) == 1:
+        rel = trouves[0]
+        info = "" if rel.upper() == nom_ppt(id_err).upper() else f"trouvé sous le nom « {rel} »"
+        return os.path.join(dossier_src, rel), info
+    if trouves:
+        return None, (f"plusieurs PPT portent l'ID erreur {id_err} ({', '.join(sorted(trouves)[:4])}) : aucun "
+                      "n'est utilisé — gardez-en un seul")
+    if not ppts:
+        info = f"aucun PPT dont le nom se termine par « _{id_err}.pptx » ; le dossier ne contient aucun PPT ({autres} autre(s) fichier(s))"
     else:
         apercu = ", ".join(sorted(ppts)[:3]) + (" …" if len(ppts) > 3 else "")
-        info = f"le dossier contient {len(ppts)} autre(s) PPT ({apercu})"
+        info = (f"aucun PPT dont le nom se termine par « _{id_err}.pptx » ; le dossier contient "
+                f"{len(ppts)} autre(s) PPT ({apercu})")
     if dst and os.path.isfile(dst):
         info += " ; un PPT existe déjà dans SharePoint pour cet ID (peut-être déjà livré)"
     return None, info
 
 
 def _autres_ppt(dossier, saisis) -> list[str]:
-    """ID des cas_analyse_<ID>.pptx du dossier qui ne font pas partie des ID saisis."""
+    """PPT du dossier (sous-dossiers compris) qui ne portent AUCUN des ID erreur traités : ceux
+    d'autres ID, ou dont le nom ne permet pas de dire à quel ID ils appartiennent. Le dossier est
+    alors conservé, pour ne jamais supprimer un PPT non livré."""
     res = []
-    for f in sorted(os.listdir(dossier)):
-        if f.lower().startswith(PPT_PREFIX) and f.lower().endswith(".pptx"):
-            i = f[len(PPT_PREFIX):-len(".pptx")].upper()
-            if i not in saisis:
-                res.append(i)
+    for racine, _dossiers, fichiers in os.walk(dossier):
+        for f in sorted(fichiers):
+            if f.lower().endswith(".pptx") and not f.startswith("~$") \
+                    and not any(porte_id_erreur(f, e) for e in saisis):
+                res.append(f[:-len(".pptx")])
     return res
 
 
@@ -416,7 +451,7 @@ def ranger_ids(root_sp, commune, dossier_src, ids, ppt_mode, supprimer, log_fn, 
             try: donnees = lire_lignes(excel_src, ids)
             except Exception as e:
                 donnees = {}; log_fn(f"    ❌ Lecture Excel Prod IA impossible : {e}", LOG_ERR)
-        groupes = _groupes_ppt(ids, id_erreur, excel_src, excel_dst, commune, dep, nom_dst, stats, echec, log_fn)
+        groupes = _groupes_ppt(ids, excel_src, excel_dst, commune, dep, nom_dst, stats, echec, log_fn)
         refus_onedrive = 0          # refus OneDrive consécutifs (malgré les réessais) : disjoncteur
         a_liberer = []              # fichiers à libérer de l'espace local APRÈS la boucle
         liste_groupes = list(groupes.items())
@@ -429,23 +464,38 @@ def ranger_ids(root_sp, commune, dossier_src, ids, ppt_mode, supprimer, log_fn, 
                        "sont mis en attente sans être tentés (vérifiez que OneDrive est lancé, connecté, "
                        "non suspendu, avec de l'espace disque)", LOG_WARN)
                 break
-            nom = nom_ppt(id_err)
-            src, dst = os.path.join(dossier_src, nom), os.path.join(ppt_dst, nom)
-            qui = proprietaire_verrou(dst, ouvrir=False)
+            # PPT SharePoint de cet ID erreur : celui dont le nom se termine par « _<ID erreur>.pptx »
+            cibles = ppt_de_id(ppt_dst, id_err)
+            if len(cibles) > 1:
+                stats["err"] += 1
+                echec(ids_ppt, f"plusieurs PPT SharePoint portent l'ID erreur {id_err} ({', '.join(cibles[:4])}) : "
+                               "aucun n'est modifié — gardez-en un seul")
+                log_fn(f"    ⚠️ ID erreur {id_err} : plusieurs PPT dans SharePoint ({', '.join(cibles[:4])}) "
+                       "→ aucun n'est touché, pour ne pas modifier le mauvais", LOG_WARN)
+                continue
+            dst = os.path.join(ppt_dst, cibles[0]) if cibles else None
+            nom = cibles[0] if cibles else nom_ppt(id_err)
+            qui = proprietaire_verrou(dst, ouvrir=False) if dst else None
             if qui and ppt_coedition is None:
                 stats["err"] += 1; echec(ids_ppt, f"PPT {nom} ouvert par {qui} : non modifié, rejouez quand il sera fermé")
                 log_fn(f"    🔒 {nom} ouvert par {qui} : non modifié (l'écraser ferait perdre son travail)", LOG_WARN)
                 continue
             try:
-                if ppt_mode == "remplacer" or not os.path.isfile(dst):
-                    src, info = trouver_ppt(dossier_src, nom, dst)
+                if ppt_mode == "remplacer" or dst is None:
+                    src, info = trouver_ppt(dossier_src, id_err, dst)
                     if src is None:
-                        stats["err"] += 1; echec(ids_ppt, f"PPT absent de Prod IA — {info}")
-                        log_fn(f"    ⚠️ {nom} absent de Prod IA/{commune} : {info}", LOG_WARN); continue
+                        stats["err"] += 1; echec(ids_ppt, f"PPT de l'ID erreur {id_err} non trouvé dans Prod IA — {info}")
+                        log_fn(f"    ⚠️ ID erreur {id_err} : PPT non trouvé dans Prod IA/{commune} — {info}", LOG_WARN)
+                        continue
                     if info:
-                        log_fn(f"    ℹ️ {nom} : {info}", LOG_INFO)
-                    if ppt_mode == "modifier" and not os.path.isfile(dst):
-                        log_fn(f"    ℹ️ {nom} absent de SharePoint → copie du nouveau PPT", LOG_INFO)
+                        log_fn(f"    ℹ️ ID erreur {id_err} : {info}", LOG_INFO)
+                    if dst is None:                 # pas encore dans SharePoint : déposé sous son nom
+                        dst = os.path.join(ppt_dst, os.path.basename(src)); nom = os.path.basename(src)
+                        if ppt_mode == "modifier":
+                            log_fn(f"    ℹ️ {nom} : aucun PPT de l'ID erreur {id_err} dans SharePoint → copie du nouveau PPT", LOG_INFO)
+                    elif os.path.basename(src).upper() != nom.upper():
+                        log_fn(f"    ℹ️ ID erreur {id_err} : {nom} (SharePoint) remplacé par le contenu de "
+                               f"{os.path.basename(src)} (Prod IA) — nom SharePoint conservé", LOG_INFO)
                     if qui:                 # ouvert : remplacement des diapositives en co-édition
                         if not _ppt_coedition(ppt_coedition, "remplacer", dst, qui, log_fn, src=src):
                             stats["err"] += 1; echec(ids_ppt, f"PPT {nom} ouvert par {qui} : non remplacé")
@@ -458,6 +508,16 @@ def ranger_ids(root_sp, commune, dossier_src, ids, ppt_mode, supprimer, log_fn, 
                     refus_onedrive = 0
                     continue
                 d = next((donnees[i] for i in ids_ppt if i in donnees), None)
+                # Un PPT ne porte qu'une analyse : si les ID imm qui le partagent ont des valeurs
+                # différentes, on ne choisit pas à leur place.
+                distinctes = {(donnees[i].get(COL_REMARQUE), donnees[i].get(COL_LIEN_SV)) for i in ids_ppt if i in donnees}
+                if len(distinctes) > 1:
+                    stats["err"] += 1
+                    echec(ids_ppt, f"{len(ids_ppt)} ID imm partagent le PPT {nom} (ID erreur {id_err}) avec des "
+                                   f"« {COL_REMARQUE} » / « {COL_LIEN_SV} » différents : PPT non modifié")
+                    log_fn(f"    ⚠️ {nom} : les ID imm {', '.join(ids_ppt)} (même ID erreur {id_err}) ont des valeurs "
+                           f"différentes → PPT non modifié (un PPT ne porte qu'une analyse)", LOG_WARN)
+                    continue
                 if d is None:
                     stats["err"] += 1; echec(ids_ppt, "PPT non modifié (ID absent de l'Excel Prod IA)")
                     log_fn(f"    ⚠️ {', '.join(ids_ppt)} absent(s) de l'Excel Prod IA → {nom} non modifié", LOG_WARN); continue
