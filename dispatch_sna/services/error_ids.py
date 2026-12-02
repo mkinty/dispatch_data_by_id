@@ -27,7 +27,15 @@ def nom_ppt(id_err: str) -> str:
 # ── ID imm ────────────────────────────────────────────────────────
 # « ID- » + code INSEE (5 caractères, Corse 2A/2B comprise) + numéro : ID-3806800000IW.
 # Même motif que audit_validation_finale (avf/services/detection.py).
-ID_IMM_PATTERN = re.compile(r"(?<![0-9A-Z])ID-((?:2[AB]\d{3})|\d{5})[0-9A-Z]+(?![0-9A-Z])")
+# Lots LA POSTE : aussi « IMB/ » + code INSEE + segments : IMB/01283/X/03NQ, IMB-05023-AAACW.
+ID_IMM_PATTERN = re.compile(
+    r"(?<![0-9A-Z/-])(?:ID-(?P<id>(?:2[AB]\d{3})|\d{5})[0-9A-Z]+"
+    r"|IMB[/-](?P<imb>(?:2[AB]\d{3})|\d{5})(?:[/-][0-9A-Z]+)+)(?![0-9A-Z/-])")
+
+
+def est_id_imm(texte) -> bool:
+    """Vrai pour un ID imm (ID-…, IMB/…, IMB-…), faux pour un ID erreur (01283_12)."""
+    return ID_IMM_PATTERN.fullmatch("".join(str(texte or "").split()).upper()) is not None
 
 
 def extraire_ids_imm(texte: str) -> dict[str, list[str]]:
@@ -35,7 +43,7 @@ def extraire_ids_imm(texte: str) -> dict[str, list[str]]:
     Un en-tête « ID imm » collé avec les valeurs est ignoré (il ne correspond pas au motif)."""
     groupes: dict[str, list[str]] = {}
     for m in ID_IMM_PATTERN.finditer((texte or "").upper()):
-        ids = groupes.setdefault(m.group(1), [])
+        ids = groupes.setdefault(m.group("id") or m.group("imb"), [])
         if m.group(0) not in ids:
             ids.append(m.group(0))
     return groupes
@@ -44,4 +52,4 @@ def extraire_ids_imm(texte: str) -> dict[str, list[str]]:
 def insee_de_id_imm(id_imm: str) -> str:
     """Code commune d'un ID imm : les 5 caractères après « ID- » (ID-2B030000006D → 2B030)."""
     m = ID_IMM_PATTERN.fullmatch("".join(str(id_imm or "").split()).upper())
-    return m.group(1) if m else ""
+    return (m.group("id") or m.group("imb")) if m else ""

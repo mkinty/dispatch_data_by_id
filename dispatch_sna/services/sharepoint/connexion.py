@@ -257,6 +257,7 @@ def _connecter(lien, on_etape, interactif, delai_s, delai_silencieux_s, fabrique
                 time.sleep(pas_s); continue
             # 1. Voie directe
             client = client_factory(lien.hote, cookies)
+            client.reessayer = False          # pendant la connexion : diagnostic rapide, pas de réessais
             delai = getattr(client, "delai_s", None)
             if delai:
                 client.delai_s = min(delai, DELAI_ESSAI_S)   # un essai ne bloque pas 60 s
@@ -264,6 +265,7 @@ def _connecter(lien, on_etape, interactif, delai_s, delai_silencieux_s, fabrique
                 verifier(client)
                 if delai:
                     client.delai_s = delai
+                client.reessayer = True
                 _trace(f"essai {n} : accès direct accepté (cookies {', '.join(session) or 'du site'}) : OK")
                 return client, False, ""
             except AccesImpossible:
@@ -283,8 +285,10 @@ def _connecter(lien, on_etape, interactif, delai_s, delai_silencieux_s, fabrique
                     relais = client_factory(lien.hote, {})
                     relais.transport = (lambda methode, url, entetes, donnees, delai_r, _nav=nav:
                                         _nav.requete(lien.hote, methode, url, entetes, donnees, delai_r))
+                    relais.reessayer = False
                     try:
                         verifier(relais)
+                        relais.reessayer = True
                         _trace(f"essai {n} : accès PAR LE NAVIGATEUR accepté : OK")
                         return relais, True, ""
                     except (AccesImpossible, NavigateurFerme):

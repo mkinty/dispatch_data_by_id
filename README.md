@@ -221,6 +221,18 @@ Décocher la case revient à l'ancienne réécriture du fichier (openpyxl).
 `"excel_visible": true` dans `config_dispatcher.json` affiche Excel pendant le
 traitement (diagnostic).
 
+## Grosses communes et lots LA POSTE
+
+- **Commune complète, deux liens SharePoint** : chaque fichier est **copié sur le serveur** (copie SharePoint, 6 à la fois). Rien ne transite par le poste. Mesuré à l'échelle de la commune 01283 (2 716 fichiers, 5,4 Go) : environ 1 min 20, même en passant par le navigateur. Avant, tout le dossier était téléchargé puis renvoyé. Les erreurs sont comptées fichier par fichier, l'avancement est affiché tous les 250 PPT, et le dossier Prod IA n'est mis à la corbeille que si tout est copié. Relancer ne recopie que ce qui est nécessaire, sans risque.
+- **Mise à jour par ID imm avec une source « À déposer » par lien** : seuls l'Excel et les PPT des ID erreur concernés sont téléchargés (4 fichiers au lieu de 2 716 pour 3 ID). Les autres fichiers sont reproduits vides, pour que l'outil sache qu'il reste d'autres PPT et ne supprime jamais le dossier à tort.
+- **Erreurs passagères réessayées** : « Failed to fetch » du navigateur, délai dépassé, SharePoint occupé (429/503). Il y a 4 nouveaux essais, avec des pauses croissantes ou celle demandée par SharePoint.
+- **Formats d'ID imm** : `ID-0411200001PH`, `IMB/04112/X/04L6` et `IMB-04112-AAACW`. Les deux derniers sont ceux des lots LA POSTE. Le code INSEE est lu après « ID- », ou entre le 1er et le 2e séparateur (`IMB/04112/…`, `IMB-04112-…`). C'est vérifié sur les 12 673 ID imm réels des lots LA POSTE. La règle s'applique à la saisie, au regroupement par commune, à l'aperçu, à la recherche de la ligne dans l'Excel (y compris en co-édition Excel), aux ID en attente, au bilan des échecs et au rapport CSV.
+- **Écriture de l'ID** : la comparaison ignore la casse et **tous** les espaces, y compris insécables (`imb / 04112 / x / 04l6` dans une cellule est bien `IMB/04112/X/04L6`).
+- **ID imm portant le code d'une commune voisine** : c'est un cas réel, par exemple `ID-0415200001UR` (code 04152) dont la ligne est dans l'Excel de 04112. Si la commune lue dans l'ID n'a pas de dossier dans Prod IA, l'ID est cherché au lancement dans les Excel des communes présentes et traité avec la commune qui le contient. La confirmation l'indique. Pour une source par lien, seuls les Excel sont téléchargés.
+- **Racine sans dossiers DepXX** : une racine qui contient directement les dossiers commune (ex. `audit_SNA/DepLAPOSTE/01283`) est acceptée, en local comme par lien.
+- **Excel volumineux** (9 000 lignes) : la recherche des ID erreur lit le fichier en une passe (environ 1 s au lieu de 5 s) et garde le résultat tant que le fichier ne change pas.
+- **Nettoyage plus prudent** : en mise à jour par ID avec colonnes Excel cochées, le dossier Prod IA est aussi conservé s'il contient des PPT d'autres ID erreur, et plus seulement des lignes Excel d'autres ID.
+
 ## Identification des PPT : l'ID erreur exact à la fin du nom
 
 En mise à jour par ID imm, **chaque ligne** (ID imm) donne son **ID erreur**, lu dans la colonne « ID erreur » de sa ligne, dans l'Excel Prod IA et dans l'Excel SharePoint. Le PPT de cet ID erreur est **celui dont le nom se termine par `_<ID erreur>.pptx`** (la casse est ignorée, le préfixe est libre). C'est vrai dans Prod IA (sous-dossiers compris) comme dans `DepXX/<commune>/analyse/`.

@@ -6,7 +6,7 @@ import shutil
 
 from .constantes import (AUDIT_PREFIX, PPT_FOLDER, PPT_PREFIX, COL_ID_IMM, COL_REMARQUE, COL_LIEN_SV,
                          LOG_OK, LOG_INFO, LOG_WARN, LOG_ERR)
-from .chemins import get_dep, onedrive_pin, copier_remplacer
+from .chemins import dossier_commune, get_dep, onedrive_pin, copier_remplacer
 from .error_ids import nom_ppt
 from .ecriture import proprietaire_verrou
 from .excel_rows import (cle_de, est_onglet_audit, lire_ids_erreur_detail, lire_lignes, maj_lignes_excel,
@@ -29,7 +29,7 @@ def ranger_commune(prod_ia, root_sp, commune, dossier_src, supprimer, log_fn, ph
         if phase_fn: phase_fn(n, e)
 
     dep = get_dep(commune)
-    dossier_dst = os.path.join(root_sp, dep, commune)
+    dossier_dst = dossier_commune(root_sp, commune)
     ppt_dst = os.path.join(dossier_dst, PPT_FOLDER)
 
     phase("verif", "run")
@@ -386,7 +386,7 @@ def ranger_ids(root_sp, commune, dossier_src, ids, ppt_mode, supprimer, log_fn, 
 
     maj_excel = maj_excel or maj_lignes_excel
     dep = get_dep(commune)
-    dossier_dst = os.path.join(root_sp, dep, commune)
+    dossier_dst = dossier_commune(root_sp, commune)
     ppt_dst = os.path.join(dossier_dst, PPT_FOLDER)
     excel_dst = os.path.join(dossier_dst, f"{AUDIT_PREFIX}{commune}.xlsx")
     nom_dst = os.path.basename(excel_dst)
@@ -577,10 +577,16 @@ def ranger_ids(root_sp, commune, dossier_src, ids, ppt_mode, supprimer, log_fn, 
     #      en attente ; seuls comptent les PPT d'autres ID présents dans le dossier.
     phase("nettoyage", "run")
     saisis = {i.upper() for i in ids}
+    # Dans tous les cas, un PPT qui ne porte aucun des ID erreur traités (autre ID, ou PPT non livré
+    # car aucune option PPT n'est cochée) garde le dossier : le supprimer le perdrait.
+    ppt_autres = _autres_ppt(dossier_src, {e.upper() for e in groupes})
     if excel_voulu:
-        autres, quoi = [i for i in ids_src if i not in saisis], "ligne(s) Excel d'autres ID"
+        lignes_autres = [i for i in ids_src if i not in saisis]
+        autres = lignes_autres + ppt_autres
+        quoi = ("ligne(s) Excel d'autres ID" if not ppt_autres else
+                "PPT non traité(s)" if not lignes_autres else "ligne(s) Excel / PPT d'autres ID")
     else:   # PPT seuls : les PPT sont nommés par ID erreur — ceux des ID saisis (groupes)
-        autres, quoi = _autres_ppt(dossier_src, {e.upper() for e in groupes}), "PPT d'autres ID"
+        autres, quoi = ppt_autres, "PPT d'autres ID"
     if stats["err"]:
         log_fn(f"  ⚠️ {stats['err']} erreur(s) → dossier Prod IA/{commune} conservé", LOG_WARN)
         phase("nettoyage", "err")

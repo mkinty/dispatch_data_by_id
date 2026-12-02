@@ -132,6 +132,6 @@ def test_rapport_csv(tmp_path):
     chemin = attente.ecrire_rapport(str(tmp_path / "rapports"), _echecs_comme_le_journal())
     with open(chemin, encoding="utf-8-sig") as f:
         lignes = list(csv.reader(f, delimiter=";"))
-    assert lignes[0] == ["ID erreur", "Commune", "Cause", "Raison détaillée"]
+    assert lignes[0] == ["ID", "Commune", "Cause", "Raison détaillée"]      # ID imm ou ID erreur
     assert len(lignes) == 1 + 4399
     assert lignes[1][1] == lignes[1][0].split("_")[0]

@@ -24,6 +24,12 @@ def _norm(v) -> str:
     return str(v).strip().upper() if v is not None else ""
 
 
+def norm_id(v) -> str:
+    """Identifiant comparable (ID imm IMB/04112/X/04L6, ID-…, ou ID erreur 04112_5) : majuscules,
+    sans aucun espace (y compris insécable). Même règle pour l'ID saisi et pour la cellule Excel."""
+    return "".join(str(v).split()).upper() if v is not None else ""
+
+
 class ExcelErreur(Exception):
     """Structure inattendue (colonne ID erreur absente...)."""
 
@@ -152,7 +158,8 @@ CLES = (COL_ID_IMM, COL_ID_ERR)
 
 def cle_de(identifiant) -> str:
     """Colonne qui identifie la ligne : « ID imm » pour ID-…, sinon « ID erreur »."""
-    return COL_ID_IMM if _norm(identifiant).startswith("ID-") else COL_ID_ERR
+    from .error_ids import est_id_imm
+    return COL_ID_IMM if est_id_imm(identifiant) else COL_ID_ERR   # IMB/04112/X/04L6, ID-…, IMB-…
 
 
 def _index_cles(ws, h, ids, ou) -> dict[str, list[int]]:
@@ -162,12 +169,12 @@ def _index_cles(ws, h, ids, ou) -> dict[str, list[int]]:
     for col in CLES:
         if col in besoin and col not in h:
             raise ExcelErreur(f"colonne « {col} » absente de l'Excel {ou}")
-    voulus = {_norm(i) for i in ids}
+    voulus = {norm_id(i) for i in ids}
     res: dict[str, list[int]] = {}
     for col in besoin:
         c = h[col]
         for r, (v,) in enumerate(ws.iter_rows(min_row=2, min_col=c, max_col=c, values_only=True), 2):
-            v = _norm(v)
+            v = norm_id(v)
             if v not in voulus or cle_de(v) != col:
                 continue
             if col == COL_ID_IMM:
@@ -184,7 +191,7 @@ def _valeurs_cle(ws, h, ids) -> list[str]:
         if col in h:
             c = h[col]
             for (v,) in ws.iter_rows(min_row=2, min_col=c, max_col=c, values_only=True):
-                v = _norm(v)
+                v = norm_id(v)
                 if v:
                     vus.setdefault(v, None)
     return list(vus)
@@ -265,20 +272,51 @@ def lire_ids_erreur(chemin: str, ids) -> dict[str, str]:
 
 def lire_ids_erreur_detail(chemin: str, ids) -> dict[str, list[str]]:
     """{ID imm → ID erreur DISTINCTS de toutes ses lignes} ; liste vide = ID imm présent mais cellule
-    « ID erreur » vide ; ID imm absent du fichier = non listé. Sert à identifier les PPT sans ambiguïté."""
-    wb = load_workbook(chemin, read_only=False)
-    ws = trouver_onglet(wb)
-    h = _entetes(ws)
-    res = {}
-    for i, rangs in _index_cles(ws, h, ids, "").items():
-        valeurs = []
-        if COL_ID_ERR in h:
-            for r in rangs:
-                v = _norm(ws.cell(r, h[COL_ID_ERR]).value)
-                if v and v not in valeurs:
-                    valeurs.append(v)
-        res[i] = valeurs
+    « ID erreur » vide ; ID imm absent du fichier = non listé. Sert à identifier les PPT sans ambiguïté.
+
+    Lecture EN FLUX (une passe, valeurs seulement) : sur un audit de 9 000 lignes × 70 colonnes,
+    environ 1 s au lieu de 5 s pour un chargement complet. Résultat gardé tant que le fichier ne
+    change pas (le même Excel est consulté plusieurs fois par commune)."""
+    voulus = {norm_id(i) for i in ids if cle_de(i) == COL_ID_IMM}
+    if not voulus:
+        return {}
+    try:
+        st = os.stat(chemin)
+        cle = (os.path.abspath(chemin), st.st_mtime_ns, st.st_size, frozenset(voulus))
+    except OSError:
+        cle = None
+    if cle is not None and cle in _MEMO_IDS_ERREUR:
+        return {k: list(v) for k, v in _MEMO_IDS_ERREUR[cle].items()}
+    wb = load_workbook(chemin, read_only=True)
+    try:
+        ws = trouver_onglet(wb)
+        lignes = ws.iter_rows(values_only=True)
+        entetes = [str(v).strip() if v is not None else "" for v in next(lignes, ())]
+        if COL_ID_IMM not in entetes:
+            raise ExcelErreur(f"colonne « {COL_ID_IMM} » absente de l'Excel")
+        i_imm = entetes.index(COL_ID_IMM)
+        i_err = entetes.index(COL_ID_ERR) if COL_ID_ERR in entetes else None
+        res: dict[str, list[str]] = {}
+        for ligne in lignes:
+            if i_imm >= len(ligne):
+                continue
+            v = norm_id(ligne[i_imm])
+            if v not in voulus:
+                continue
+            valeurs = res.setdefault(v, [])
+            e = norm_id(ligne[i_err]) if i_err is not None and i_err < len(ligne) else ""
+            if e and e not in valeurs:
+                valeurs.append(e)
+    finally:
+        wb.close()
+    if cle is not None:
+        if len(_MEMO_IDS_ERREUR) > 64:
+            _MEMO_IDS_ERREUR.clear()
+        _MEMO_IDS_ERREUR[cle] = {k: list(v) for k, v in res.items()}
     return res
+
+
+_MEMO_IDS_ERREUR: dict = {}
 
 
 

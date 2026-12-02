@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -63,6 +64,7 @@ class Sources:
         self._prod_serveur: dict[str, tuple[str, str]] | None = None   # commune → (chemin serveur, nom)
         self._dest: dict[str, tuple[str, list[dict]]] | None = None     # commune → (chemin serveur, fichiers)
         self.session_expiree = ""
+        self._excels_prod: dict[str, str | None] = {}
 
     # ── Cycle de vie ──────────────────────────────────────────────
     def __enter__(self):
@@ -118,17 +120,43 @@ class Sources:
     def _destinations(self) -> dict[str, tuple[str, list[dict]]]:
         if self._dest is None:
             racine, client = self.root_lien.chemin, self.client_root
-            deps = [d for d in client.dossiers(racine) if d.lower().startswith(DEP_PREFIX.lower())]
+            noms = client.dossiers(racine)
+            deps = [d for d in noms if d.lower().startswith(DEP_PREFIX.lower())]
             with ThreadPoolExecutor(max_workers=max(1, min(8, len(deps) or 1))) as pool:
                 contenus = list(pool.map(lambda d: (d, client.dossiers_et_fichiers(f"{racine}/{d}")), deps))
             self._dest = {nom.upper(): (f"{racine}/{d}/{nom}", fichiers)
                           for d, contenu in contenus for nom, fichiers in contenu.items()}
+            # Racine qui est elle-même un dossier de département / de lot : <racine>/<commune>
+            directs = [d for d in noms if chemins._CODE_COMMUNE.fullmatch(d.upper())]
+            if directs:
+                contenu = client.dossiers_et_fichiers(racine)
+                for d in directs:
+                    self._dest.setdefault(d.upper(), (f"{racine}/{d}", contenu.get(d, [])))
         return self._dest
 
     def dest_existe(self, commune: str) -> bool:
         if not self.root_lien:
-            return os.path.isdir(os.path.join(self.root_texte, chemins.get_dep(commune), commune))
+            return os.path.isdir(chemins.dossier_commune(self.root_texte, commune))
         return commune.upper() in self._destinations()
+
+    def excel_prod(self, commune: str):
+        """Excel audit Prod IA d'une commune, en local (téléchargé seul pour un lien ; gardé)."""
+        dossier = self.communes_prod().get(commune)
+        if not self.prod_lien:
+            return chemins.excel_commune_local(dossier)
+        if commune not in self._excels_prod:
+            serveur = self._prod_serveur[commune][0]
+            noms = sorted(f["Name"] for f in self.client_prod.fichiers(serveur)
+                          if f["Name"].lower().endswith(".xlsx") and not f["Name"].startswith("~"))
+            prefere = [n for n in noms if n.lower().startswith(AUDIT_PREFIX)]
+            nom = (prefere or noms or [None])[0]
+            local = None
+            if nom:
+                local = os.path.join(self._travail(), "excels_prod", commune, nom)
+                os.makedirs(os.path.dirname(local), exist_ok=True)
+                self.client_prod.telecharger(f"{serveur}/{nom}", local)
+            self._excels_prod[commune] = local
+        return self._excels_prod[commune]
 
     def supprimer_si_vide(self, log_fn) -> None:
         if self.prod_lien:
@@ -158,12 +186,30 @@ class Chantier:
         self._crees: set[str] = set()
         self._src_serveur = None
         self.telecharges = 0
+        self._arbre_src: list[str] = []
+        client_prod = sources.client_prod
         if sources.prod_lien and self.dossier_src:
             self._src_serveur = sources._prod_serveur[commune][0]
             shutil.rmtree(self.dossier_src, ignore_errors=True)
-            self.telecharges += len(sources.client_prod.telecharger_dossier(self._src_serveur, self.dossier_src))
+            if ids is None:          # commune complète vers un dossier LOCAL : tout est nécessaire
+                self.telecharges += len(client_prod.telecharger_dossier(self._src_serveur, self.dossier_src))
+            else:
+                # Par ID : seulement l'Excel d'abord (les autres fichiers sont reproduits VIDES, pour que
+                # le nettoyage voie qu'il reste d'autres PPT) ; puis les seuls PPT des ID erreur concernés.
+                self._arbre_src = client_prod.lister_arbre(self._src_serveur)
+                self.telecharges += len(client_prod.telecharger_dossier(
+                    self._src_serveur, self.dossier_src, arbre=self._arbre_src,
+                    garder=lambda rel: rel.lower().endswith(".xlsx")))
         if sources.root_lien:
             self._preparer_destination(ids, ppt_mode, excel)
+        if sources.prod_lien and self.dossier_src and ids is not None and ppt_mode:
+            voulus = self._ids_erreur_voulus(ids)
+            for rel in self._arbre_src:
+                nom = rel.rsplit("/", 1)[-1]
+                if any(porte_id_erreur(nom, e) for e in voulus):
+                    client_prod.telecharger(f"{self._src_serveur}/{rel}",
+                                            os.path.join(self.dossier_src, *rel.split("/")))
+                    self.telecharges += 1
 
     # Destination SharePoint par lien
     def _local_dst(self) -> str:
@@ -190,15 +236,7 @@ class Chantier:
         # identifiés par l'ID erreur à la fin de leur nom. Téléchargés avec leur version (ETag) pour
         # les deux modes : « remplacer » écrase ainsi LE fichier de cet ID erreur (même s'il porte un
         # autre préfixe), et ranger_ids voit les doublons (plusieurs PPT pour un ID → aucun touché).
-        voulus = {str(i).upper() for i in ids if cle_de(i) != COL_ID_IMM}
-        imm = [i for i in ids if cle_de(i) == COL_ID_IMM]
-        for chemin in (self._excel_src(), excel_local if os.path.isfile(excel_local) else None):
-            if imm and chemin:
-                try:
-                    trouves = lire_ids_erreur_detail(chemin, imm)
-                except Exception:   # noqa: BLE001 — ranger_ids le signalera
-                    trouves = {}
-                voulus |= {e for valeurs in trouves.values() for e in valeurs}
+        voulus = self._ids_erreur_voulus(ids)
         if not voulus:
             return
         try:
@@ -214,6 +252,22 @@ class Chantier:
                 shutil.copyfile(loc, orig)
                 self._originaux[loc] = orig
                 self.telecharges += 1
+
+    def _ids_erreur_voulus(self, ids) -> set[str]:
+        """ID erreur concernés par les ID saisis : lus sur leurs lignes (Excel Prod IA et SharePoint)."""
+        voulus = {str(i).upper() for i in ids if cle_de(i) != COL_ID_IMM}
+        imm = [i for i in ids if cle_de(i) == COL_ID_IMM]
+        dst = (self._local_dst() if self.s.root_lien
+               else chemins.dossier_commune(self.s.root_local, self.commune))
+        excel_dst = os.path.join(dst, f"{AUDIT_PREFIX}{self.commune}.xlsx")
+        for chemin in (self._excel_src(), excel_dst if os.path.isfile(excel_dst) else None):
+            if imm and chemin:
+                try:
+                    trouves = lire_ids_erreur_detail(chemin, imm)
+                except Exception:   # noqa: BLE001 — ranger_ids le signalera
+                    trouves = {}
+                voulus |= {e for valeurs in trouves.values() for e in valeurs}
+        return voulus
 
     def _excel_src(self):
         if not self.dossier_src or not os.path.isdir(self.dossier_src):
@@ -394,6 +448,141 @@ class Chantier:
             log_fn(f"  ⚠️ Dossier Prod IA/{self.commune} non mis à la corbeille : {_message_session(e)}", "#ffb547")
         except Exception as e:   # noqa: BLE001
             log_fn(f"  ⚠️ Dossier Prod IA/{self.commune} non mis à la corbeille sur SharePoint : {e}", "#ffb547")
+
+
+# ── Commune complète, de SharePoint à SharePoint : copie SUR le serveur ─────
+PARALLELES_COPIE = 6          # copies simultanées (SharePoint limite le débit au-delà)
+PAS_AVANCEMENT = 250          # un message d'avancement tous les N PPT
+
+
+def ranger_commune_serveur(sources: "Sources", commune: str, supprimer: bool, log_fn, phase_fn=None, ppt=None):
+    """Range une commune quand les DEUX sources sont des liens SharePoint, sans faire transiter les
+    fichiers par le poste : chaque fichier est COPIÉ SUR LE SERVEUR (même site), en parallèle.
+
+    Avant, tout le dossier Prod IA était téléchargé puis renvoyé : 5,4 Go pour une commune de
+    2 700 PPT, des dizaines de minutes par le navigateur, et le moindre incident réseau faisait
+    échouer toute la commune. Ici : erreurs comptées fichier par fichier (réessais automatiques
+    des incidents passagers), avancement affiché, dossier Prod IA mis à la corbeille seulement si
+    tout est copié. Sites différents : chaque fichier est transféré seul (téléchargé puis déposé).
+
+    Même contrat que dispatcher.ranger_commune : stats {"excel", "ppt", "err"}, ou None si la
+    destination est introuvable."""
+    def phase(n, e="run"):
+        if phase_fn:
+            phase_fn(n, e)
+
+    from ..constantes import LOG_ERR, LOG_INFO, LOG_OK, LOG_WARN
+    cp, cr = sources.client_prod, sources.client_root
+    dep = chemins.get_dep(commune)
+    src = sources._prod_serveur_charge()[commune][0]
+    phase("verif", "run")
+    dest = sources._destinations().get(commune.upper())
+    if dest is None:
+        log_fn(f"  ❌ Destination introuvable sur SharePoint : {dep}/{commune}", LOG_ERR)
+        log_fn("     → dossier laissé dans Prod IA (non supprimé)", LOG_WARN)
+        phase("verif", "err")
+        return None
+    dst = dest[0]
+    rel = dst[len(sources.root_lien.chemin):].strip("/")          # « Dep01/01283 » ou « 01283 »
+    dep = rel.rsplit("/", 1)[0] if "/" in rel else sources.root_lien.chemin.rsplit("/", 1)[-1]
+    phase("verif", "ok")
+
+    phase("analyse", "run")
+    noms = [f["Name"] for f in cp.fichiers(src) if not f["Name"].startswith("~")]
+    excels = [n for n in noms if n.lower().endswith(".xlsx")]
+    ppts = [n for n in noms if n.lower().endswith(".pptx")]
+    meme_site = cp is cr and rest.site_de(src) == rest.site_de(dst)
+    log_fn(f"  📁 {len(excels)} Excel · {len(ppts)} PPT à ranger — "
+           + ("copie sur le serveur SharePoint (rien ne transite par le poste)" if meme_site
+              else "sites différents : transfert fichier par fichier"), LOG_INFO)
+    phase("analyse", "ok")
+    stats = {"excel": 0, "ppt": 0, "err": 0}
+    verrou = threading.Lock()
+
+    def transferer(chemin_src, cible):
+        if meme_site:
+            cr.copier_serveur(chemin_src, cible)
+            return
+        with tempfile.TemporaryDirectory(prefix="dispatch_transfert_") as tmp:
+            local = cp.telecharger(chemin_src, os.path.join(tmp, "f"))
+            with open(local, "rb") as f:
+                dossier, nom = cible.rsplit("/", 1)
+                cr.deposer(dossier, nom, f.read())
+
+    def une_copie(nom, cible, genre):
+        """→ None si copié, sinon la raison de l'échec (journalisée)."""
+        try:
+            transferer(f"{src}/{nom}", cible)
+            return None
+        except rest.FichierVerrouille as e:
+            qui = cr.verrou_par(cible) or "un autre utilisateur"
+            if genre == "ppt" and ppt is not None:
+                try:
+                    with tempfile.TemporaryDirectory(prefix="dispatch_coedition_") as tmp:
+                        local = cp.telecharger(f"{src}/{nom}", os.path.join(tmp, nom))
+                        r = ppt.remplacer(cr.url(cible), local)
+                    if not r.get("non_verifie"):
+                        log_fn(f"    ✍️ {nom} ouvert par {qui} : remplacé en co-édition PowerPoint", LOG_INFO)
+                        return None
+                except Exception as e2:   # noqa: BLE001
+                    return f"{nom} ouvert par {qui} : non remplacé ({_court(e2)})"
+            return f"{nom} ouvert par {qui} sur SharePoint : non remplacé ({_court(e)})"
+        except rest.AuthentificationRequise as e:
+            sources.session_expiree = str(e)
+            raise
+        except Exception as e:   # noqa: BLE001
+            return f"{nom} : {_court(e)}"
+
+    phase("excel", "run")
+    for nom in excels:
+        raison = une_copie(nom, f"{dst}/{AUDIT_PREFIX}{commune}.xlsx", "excel")
+        if raison:
+            stats["err"] += 1
+            log_fn(f"    ❌ Excel {raison}", LOG_ERR)
+        else:
+            stats["excel"] += 1
+            log_fn(f"  📊 Excel → {dep}/{commune}/ (remplacé)", LOG_OK)
+    phase("excel", "ok" if stats["err"] == 0 else "err")
+
+    phase("ppt", "run")
+    err_avant = stats["err"]
+    if ppts:
+        cr.creer_dossier(f"{dst}/{PPT_FOLDER}")
+
+        def copier_ppt(nom):
+            raison = une_copie(nom, f"{dst}/{PPT_FOLDER}/{nom}", "ppt")
+            with verrou:
+                if raison:
+                    stats["err"] += 1
+                    log_fn(f"    ❌ PPT {raison}", LOG_ERR)
+                else:
+                    stats["ppt"] += 1
+                faits = stats["ppt"] + stats["err"] - err_avant
+                if faits % PAS_AVANCEMENT == 0 and faits < len(ppts):
+                    log_fn(f"    … {faits}/{len(ppts)} PPT traités", LOG_INFO)
+        with ThreadPoolExecutor(max_workers=PARALLELES_COPIE) as pool:
+            list(pool.map(copier_ppt, ppts))
+    log_fn(f"  🖼️  {stats['ppt']} PPT → {dep}/{commune}/{PPT_FOLDER}/", LOG_OK)
+    phase("ppt", "ok" if stats["err"] == err_avant else "err")
+
+    phase("nettoyage", "run")
+    if stats["err"]:
+        log_fn(f"  ⚠️ {stats['err']} erreur(s) → dossier Prod IA/{commune} conservé (relancez : seuls "
+               "les fichiers sont recopiés, sans risque)", LOG_WARN)
+        phase("nettoyage", "err")
+    elif not supprimer:
+        log_fn("  ⏭️ Suppression désactivée (dossier gardé)", LOG_INFO)
+        phase("nettoyage", "ok")
+    else:
+        try:
+            cp.recycler_dossier(src)
+            log_fn(f"  ♻️  Dossier SharePoint « {src.rsplit('/', 1)[-1]} » mis à la corbeille du site (restaurable)",
+                   LOG_WARN)
+            phase("nettoyage", "ok")
+        except Exception as e:   # noqa: BLE001
+            log_fn(f"  ⚠️ Dossier Prod IA/{commune} non mis à la corbeille : {_court(e)}", LOG_WARN)
+            phase("nettoyage", "err")
+    return stats
 
 
 def _court(e) -> str:

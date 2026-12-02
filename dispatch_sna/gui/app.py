@@ -13,17 +13,18 @@ from contextlib import nullcontext
 
 from ..config import load_config, save_config, ATTENTE_FILE, RAPPORTS_DIR
 from ..services import attente
-from ..services.chemins import calculer_apercu, get_dep
+from ..services.chemins import calculer_apercu, get_dep, rattacher_ids
 from ..services.constantes import COL_ID_ERR, COL_ID_IMM
 from ..services.dispatcher import ranger_commune, ranger_ids
 from ..services.ecriture import SessionEcriture
-from ..services.error_ids import extraire_ids, extraire_ids_imm
+from ..services.error_ids import est_id_imm, extraire_ids, extraire_ids_imm
 from ..services.excel_rows import lire_entetes
 from ..services.excel_com import SessionExcelSurveillee, ExcelIndisponible, excel_disponible
 from ..services.ppt_com import PowerPointALaDemande
 from ..services.sharepoint import connexion as sp_cx, rest as sp_rest
 from ..services.sharepoint.navigateur import NavigateurFerme, NavigateurIndisponible
-from ..services.sharepoint.sources import Sources, detecter_colonnes as detecter_colonnes_sources
+from ..services.sharepoint.sources import (Sources, detecter_colonnes as detecter_colonnes_sources,
+                                           ranger_commune_serveur)
 from .theme import (C_ACCENT, C_AMBER, C_BG, C_BORDER, C_BORDER2, C_CARD, C_CYAN, C_GREEN, C_MUTED,
                     C_PANEL, C_PANEL2, C_PURPLE, C_RED, C_TEXT, C_TEXT2, F_BODY, F_MONO, F_TITLE)
 
@@ -216,7 +217,7 @@ class App(tk.Tk):
 
         # Saisie des ID imm (mode ids uniquement)
         self.frm_ids = tk.Frame(act, bg=C_CARD)
-        tk.Label(self.frm_ids, text="Collez vos ID imm, un par ligne (ex : ID-3806800000IW) — chacun désigne une ligne du fichier audit :",
+        tk.Label(self.frm_ids, text="Collez vos ID imm, un par ligne (ex : ID-3806800000IW, IMB/01283/X/03NQ, IMB-05023-AAACW) — chacun désigne une ligne du fichier audit :",
                  bg=C_CARD, fg=C_TEXT2, font=(F_BODY,9)).pack(anchor="w")
         ids_box = tk.Frame(self.frm_ids, bg="#060a12", highlightthickness=1,
                            highlightbackground=C_BORDER2, highlightcolor=C_ACCENT)
@@ -228,7 +229,7 @@ class App(tk.Tk):
         self.txt_ids.bind("<FocusIn>", lambda e: ids_box.config(highlightbackground=C_ACCENT))
         self.txt_ids.bind("<FocusOut>", lambda e: ids_box.config(highlightbackground=C_BORDER2))
         # Tk n'a pas de placeholder natif : label superposé, masqué dès que du texte est saisi
-        self.lbl_ids_ph = tk.Label(ids_box, text="ID-3806800000IW\nID-3806800000IV\nID-2B030000006D", bg="#060a12", fg=C_MUTED,
+        self.lbl_ids_ph = tk.Label(ids_box, text="ID-3806800000IW\nIMB/01283/X/03NQ\nIMB-05023-AAACW", bg="#060a12", fg=C_MUTED,
                                    font=(F_MONO,10), justify="left", cursor="xterm")
         self.lbl_ids_ph.bind("<Button-1>", lambda e: self.txt_ids.focus_set())
         self.lbl_ids_ph.place(x=9, y=7)
@@ -627,7 +628,7 @@ class App(tk.Tk):
         d = attente.charger(ATTENTE_FILE)
         if not d: return self._maj_attente_ui()
         # Entrées de l'ancienne version (ID erreur) : non rejouables, la mise à jour se fait par ID imm
-        imm = {i: v for i, v in d.items() if str(i).upper().startswith("ID-")}
+        imm = {i: v for i, v in d.items() if est_id_imm(i)}
         anciens = len(d) - len(imm)
         self.txt_ids.delete("1.0", "end"); self.txt_ids.insert("1.0", "\n".join(imm))
         detail = "\n".join(f"• {i} : {v.get('raison','')} ({v.get('date','')})" for i, v in list(imm.items())[:15])
@@ -930,9 +931,9 @@ class App(tk.Tk):
             self.lbl_ids.config(text=f"  {a['nb']} ID imm détecté(s) sur {len(a['lignes'])} commune(s)", fg=C_ACCENT)
         elif a["anciens"]:
             self.lbl_ids.config(fg=C_AMBER, text=f"  ⚠️ {a['anciens']} ID erreur reconnu(s), mais la mise à jour se "
-                                "fait désormais par ID imm (ex : ID-3806800000IW) : collez la colonne « ID imm »")
+                                "fait désormais par ID imm (ex : ID-3806800000IW, IMB/01283/X/03NQ) : collez la colonne « ID imm »")
         else:
-            self.lbl_ids.config(text="  Aucun ID imm détecté (format attendu : ID-3806800000IW)", fg=C_MUTED)
+            self.lbl_ids.config(text="  Aucun ID imm détecté (formats : ID-3806800000IW, IMB/01283/X/03NQ, IMB-05023-AAACW)", fg=C_MUTED)
         if not a["lignes"]:
             return self._set_status("✍️ Collez des ID imm pour préparer la mise à jour", C_MUTED)
         self._set_status(f"🎯 {a['nb']} ID imm sur {a['n_ok']} commune(s) prête(s)"
@@ -1028,11 +1029,16 @@ class App(tk.Tk):
                         self._log(f"\n📍 Commune {commune}  ({i}/{len(codes)})", C_AMBER)
                         libelle = "❌ Dest. absente"
                         try:
-                            ch = src.preparer(commune, ppt=pp)
-                            stats = ranger_commune(ch.prod_ia, ch.root_sp, commune, ch.dossier_src, supprimer,
-                                                   self._log, phase_fn=self._cb_phase, publier=ch.publier,
-                                                   ppt_coedition=pp)
-                            ch.finaliser(self._log)
+                            if src.prod_lien and src.root_lien:
+                                # Deux liens SharePoint : copie sur le serveur, rien ne transite par le poste
+                                stats = ranger_commune_serveur(src, commune, supprimer, self._log,
+                                                               phase_fn=self._cb_phase, ppt=pp)
+                            else:
+                                ch = src.preparer(commune, ppt=pp)
+                                stats = ranger_commune(ch.prod_ia, ch.root_sp, commune, ch.dossier_src, supprimer,
+                                                       self._log, phase_fn=self._cb_phase, publier=ch.publier,
+                                                       ppt_coedition=pp)
+                                ch.finaliser(self._log)
                         except Exception as e:
                             stats, libelle = None, "❌ SharePoint" if src.distant else "❌ Erreur"
                             raison = self._raison_sharepoint(e)
@@ -1071,7 +1077,7 @@ class App(tk.Tk):
         groupes = self._ids()
         if not groupes:
             anciens = sum(len(v) for v in extraire_ids(self.txt_ids.get("1.0", "end")).values())
-            messagebox.showinfo("Rien à faire", "Aucun ID imm valide détecté (format attendu : ID-3806800000IW)."
+            messagebox.showinfo("Rien à faire", "Aucun ID imm valide détecté (formats : ID-3806800000IW, IMB/01283/X/03NQ, IMB-05023-AAACW)."
                                 + (f"\n\n{anciens} ID erreur reconnu(s) : la mise à jour se fait désormais par "
                                    "ID imm, qui désigne une ligne précise. Collez la colonne « ID imm »." if anciens else ""))
             return
@@ -1132,16 +1138,26 @@ class App(tk.Tk):
         def verifier():
             src = Sources(prod_ia, root_sp)
             dispo = src.communes_prod()
-            return (src, dispo, [c for c in codes if c not in dispo],
-                    [c for c in codes if c in dispo and not src.dest_existe(c)])
+            # ID imm dont la commune lue dans l'ID (ID-04152…, IMB/04152/…) n'a pas de dossier : cherchés
+            # dans les Excel des communes présentes (ligne rattachée à une commune voisine).
+            g2, deplaces = rattacher_ids(groupes, dispo, src.excel_prod)
+            c2 = list(g2)
+            return (src, dispo, [c for c in c2 if c not in dispo],
+                    [c for c in c2 if c in dispo and not src.dest_existe(c)], g2, c2, deplaces)
         self._en_fond(f"🔄 Vérification des dossiers de {len(codes)} commune(s)…", verifier,
-                      lambda r: self._run_ids_confirmer(root_sp, prod_ia, supprimer, groupes, codes, nb, ppt_mode,
+                      lambda r: self._run_ids_confirmer(root_sp, prod_ia, supprimer, r[4], r[5], nb, ppt_mode,
                                                         ppt_txt, colonnes, excel_txt, supp_txt, excel_com,
-                                                        ecriture_txt, *r))
+                                                        ecriture_txt, *r[:4], deplaces=r[6]))
 
     def _run_ids_confirmer(self, root_sp, prod_ia, supprimer, groupes, codes, nb, ppt_mode, ppt_txt,
-                           colonnes, excel_txt, supp_txt, excel_com, ecriture_txt, src, dispo, sans_prod, sans_sp):
+                           colonnes, excel_txt, supp_txt, excel_com, ecriture_txt, src, dispo, sans_prod, sans_sp,
+                           deplaces=None):
         prealable = ""
+        if deplaces:
+            exemples = ", ".join(f"{i} → {n}" for i, (_a, n) in list(deplaces.items())[:4])
+            prealable += (f"ℹ️ {len(deplaces)} ID imm portent le code d'une autre commune, mais leur ligne est dans "
+                          f"l'Excel d'une commune de Prod IA : traités avec celle-ci ({exemples}"
+                          + (" …" if len(deplaces) > 4 else "") + ").\n")
         if sans_prod:
             prealable += (f"⚠️ {len(sans_prod)} commune(s) sur {len(codes)} n'ont PAS de dossier dans Prod IA "
                           f"({_apercu(sans_prod)}) : déjà rangées lors d'un précédent dispatch (dossier supprimé "

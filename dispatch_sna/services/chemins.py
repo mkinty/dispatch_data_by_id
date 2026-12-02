@@ -13,6 +13,20 @@ def extraire_commune_nom(nom):
     m = re.search(r'(2[ABab]\d{3}|\d{5})', nom)
     return m.group(1).upper() if m else None
 
+_CODE_COMMUNE = re.compile(r"(?:2[AB]|\d{2})\d{3}")
+
+
+def dossier_commune(racine, commune):
+    """Dossier SharePoint (synchronisé) d'une commune : <racine>/DepXX/<commune>, ou directement
+    <racine>/<commune> quand la racine est elle-même un dossier de département ou de lot
+    (ex. audit_SNA/DepLAPOSTE/01283). Le premier qui existe ; sinon la forme DepXX."""
+    standard = os.path.join(racine, get_dep(commune), commune)
+    if os.path.isdir(standard):
+        return standard
+    direct = os.path.join(racine, commune)
+    return direct if os.path.isdir(direct) else standard
+
+
 def get_dep(commune):
     return f"{DEP_PREFIX}{str(commune).strip().upper()[:2]}"
 
@@ -167,6 +181,50 @@ def supprimer_si_vide(prod_ia, log_fn):
         log_fn(f"\n⚠️ Impossible de supprimer le dossier : {e}", LOG_WARN)
 
 
+def rattacher_ids(groupes, dispo, chemin_excel):
+    """ID imm dont la commune (lue dans l'ID : après « ID- », ou entre le 1er et le 2e « / » de
+    IMB/04112/X/04L6) n'a pas de dossier dans Prod IA : cherchés dans les Excel des communes
+    présentes. Cas réel : ID-0415200001UR (code 04152) est une ligne de l'Excel de 04112.
+
+    groupes : {commune lue dans l'ID → [ID]} ; dispo : communes présentes dans Prod IA ;
+    chemin_excel(commune) → Excel Prod IA local de la commune (ou None).
+    Retourne (groupes corrigés, {ID → (commune lue, commune réelle)})."""
+    from .excel_rows import cle_de, lire_ids_erreur_detail
+    from .constantes import COL_ID_IMM
+    orphelins = [i for c, ids in groupes.items() if c not in dispo for i in ids if cle_de(i) == COL_ID_IMM]
+    deplaces = {}
+    if not orphelins:
+        return groupes, deplaces
+    origine = {i: c for c, ids in groupes.items() for i in ids}
+    for commune in sorted(dispo):
+        if not orphelins:
+            break
+        try:
+            chemin = chemin_excel(commune)
+            trouves = set(lire_ids_erreur_detail(chemin, orphelins)) if chemin else set()
+        except Exception:   # noqa: BLE001 — Excel illisible : cette commune est ignorée
+            continue
+        for i in [i for i in orphelins if i.upper() in trouves]:
+            deplaces[i] = (origine[i], commune)
+            orphelins.remove(i)
+    if not deplaces:
+        return groupes, deplaces
+    res = {}
+    for c, ids in groupes.items():
+        for i in ids:
+            res.setdefault(deplaces[i][1] if i in deplaces else c, []).append(i)
+    return res, deplaces
+
+
+def excel_commune_local(dossier):
+    """Excel audit d'un dossier commune local (audit_<commune>.xlsx de préférence)."""
+    if not dossier or not os.path.isdir(dossier):
+        return None
+    noms = sorted(f for f in os.listdir(dossier) if f.lower().endswith(".xlsx") and not f.startswith("~"))
+    prefere = [f for f in noms if f.lower().startswith("audit_")]
+    return os.path.join(dossier, (prefere or noms)[0]) if noms else None
+
+
 def calculer_apercu(par_ids, texte, prod, root, dispo=None, existe=None):
     """Données de l'aperçu (tableau, compteurs), sans aucune interface : peut tourner dans un fil.
 
@@ -175,7 +233,7 @@ def calculer_apercu(par_ids, texte, prod, root, dispo=None, existe=None):
     dispo / existe : inventaire déjà fait (sources SharePoint par lien) ; sinon dossiers locaux."""
     from .error_ids import extraire_ids, extraire_ids_imm
     dispo = lister_communes_prod(prod) if dispo is None else dispo
-    existe = existe or (lambda com: os.path.isdir(os.path.join(root, get_dep(com), com)))
+    existe = existe or (lambda com: os.path.isdir(dossier_commune(root, com)))
     res = {"par_ids": par_ids, "lignes": [], "nb": 0, "n_ok": 0, "n_no": 0, "anciens": 0}
     if par_ids:
         groupes = extraire_ids_imm(texte)
@@ -184,7 +242,7 @@ def calculer_apercu(par_ids, texte, prod, root, dispo=None, existe=None):
             res["anciens"] = sum(len(v) for v in extraire_ids(texte).values())
         for com, ids in groupes.items():
             dep = get_dep(com)
-            if com not in dispo: statut = "❌ Absent de Prod IA"
+            if com not in dispo: statut = "❌ Absent de Prod IA (ID cherchés dans les autres Excel au lancement)"
             elif not existe(com): statut = "❌ Dest. absente"
             else: statut = "⏳ À mettre à jour"
             res["lignes"].append((com, dep, len(ids), statut, statut.startswith("⏳")))

@@ -46,14 +46,16 @@ _RE_LISTE_ID = re.compile(r"\s*\([^)]*«ID»[^)]*\)")    # « (cas_analyse_…, 
 
 def cause(raison: str) -> str:
     """Raison débarrassée de ce qui est propre à un ID ou une commune, pour regrouper."""
-    t = _RE_ID.sub("«ID»", raison)
+    from .error_ids import ID_IMM_PATTERN
+    t = ID_IMM_PATTERN.sub("«ID imm»", raison)
+    t = _RE_ID.sub("«ID»", t)
     t = _RE_DEP.sub("DepXX", _RE_COMMUNE.sub("«commune»", t))
     t = _RE_LISTE_ID.sub("", t)
     return re.sub(r"\b\d+\b", "N", t)
 
 
 def _commune_de(identifiant: str) -> str:
-    """Commune d'un ID imm (ID-38068…) ou d'un ID erreur (38068_12)."""
+    """Commune d'un ID imm (ID-38068… ; IMB/38068/X/04L6 : entre le 1er et le 2e « / ») ou d'un ID erreur (38068_12)."""
     from .error_ids import insee_de_id_imm
     return insee_de_id_imm(identifiant) or str(identifiant).split("_")[0]
 
@@ -77,9 +79,9 @@ def ecrire_rapport(dossier: str, echecs: dict[str, str]) -> str:
     chemin = os.path.join(dossier, f"echecs_{datetime.now():%Y-%m-%d_%H%M%S}.csv")
     with open(chemin, "w", encoding="utf-8-sig", newline="") as f:      # BOM : accents corrects dans Excel
         w = csv.writer(f, delimiter=";")
-        w.writerow(["ID erreur", "Commune", "Cause", "Raison détaillée"])
+        w.writerow(["ID", "Commune", "Cause", "Raison détaillée"])
         for i, raison in sorted(echecs.items()):
-            w.writerow([i, i.split("_")[0], cause(raison), raison])
+            w.writerow([i, _commune_de(i), cause(raison), raison])
     return chemin
 
 

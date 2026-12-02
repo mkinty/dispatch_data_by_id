@@ -73,6 +73,42 @@ class TelechargementInterdit(PermissionError):
     )
 
 
+class ServeurOccupe(OSError):
+    """SharePoint limite le débit (429) ou est momentanément indisponible (502/503/504)."""
+
+    def __init__(self, message: str, attente_s: float | None = None):
+        super().__init__(message)
+        self.attente_s = attente_s
+
+
+PAUSES_REESSAI = (1.0, 3.0, 8.0, 15.0)   # erreurs passagères : 4 nouveaux essais, pauses croissantes
+DUREE_JETON_S = 25 * 60                  # jeton de formulaire : valable 30 min, repris avant
+_MOTIFS_PASSAGERS = ("failed to fetch", "timed out", "délai", "10054", "10053", "10060", "connection reset",
+                     "connection aborted", "remote end closed", "n'a pas répondu", "temporarily", "networkerror")
+
+
+def _dormir(secondes: float) -> None:     # remplaçable en test
+    time.sleep(secondes)
+
+
+def _passagere(exc: BaseException) -> bool:
+    """Erreur réseau passagère (à réessayer), par opposition à une réponse définitive de SharePoint."""
+    if isinstance(exc, (AuthentificationRequise, FileNotFoundError, TelechargementInterdit)):
+        return False
+    texte = f"{exc} {getattr(exc, 'reason', '')}".lower()
+    return isinstance(exc, (TimeoutError, ConnectionError)) or any(m in texte for m in _MOTIFS_PASSAGERS)
+
+
+def _attente(entetes: dict | None) -> float | None:
+    for k, v in (entetes or {}).items():
+        if k.lower() == "retry-after":
+            try:
+                return min(float(v), 120.0)
+            except ValueError:
+                return None
+    return None
+
+
 class VersionModifiee(RuntimeError):
     """Le fichier a été enregistré par quelqu'un d'autre depuis sa lecture (``If-Match``)."""
 
@@ -129,12 +165,14 @@ class ClientSharePoint:
         en-têtes)`` — les requêtes passent alors par le navigateur (cf. ``NavigateurPilote.requete``)
         au lieu d'aller directement à SharePoint (poste dont le proxy / l'inspection SSL bloque l'outil)."""
         self.transport = transport
+        self.reessayer = True        # erreurs passagères réessayées (coupé pendant la connexion : diagnostic rapide)
         self.hote = hote.lower()
         self.cookies = dict(cookies)
         self.delai_s = delai_s
         self.base = (base or f"https://{self.hote}").rstrip("/")   # remplaçable en test
         self._arborescences: dict[str, tuple[float, dict[str, list[dict]]]] = {}
         self._verrou_arbo = threading.Lock()
+        self._jetons: dict[str, tuple[float, str]] = {}
 
     # ── Requêtes ──────────────────────────────────────────────────
     def _requete(self, chemin: str, binaire: bool = False) -> bytes:
@@ -142,7 +180,27 @@ class ClientSharePoint:
 
     def _echange(self, chemin: str, binaire: bool = False, methode: str = "GET",
                  donnees: bytes | None = None, entetes: dict | None = None) -> tuple[bytes, dict]:
-        """Requête à l'API ; renvoie ``(corps, en-têtes de réponse)``."""
+        """Requête à l'API ; renvoie ``(corps, en-têtes de réponse)``.
+
+        Une erreur PASSAGÈRE (réseau coupé un instant, « Failed to fetch » du navigateur relais,
+        délai dépassé, SharePoint occupé 429/503) est réessayée après une pause croissante
+        (ou celle demandée par SharePoint) : sur des milliers de fichiers, un seul incident ne
+        fait plus échouer toute la commune."""
+        pauses = PAUSES_REESSAI if self.reessayer else ()
+        for essai, pause in enumerate(pauses + (None,), 1):
+            try:
+                return self._echange_une_fois(chemin, binaire, methode, donnees, entetes)
+            except ServeurOccupe as exc:
+                if pause is None:
+                    raise
+                _dormir(max(pause, exc.attente_s or 0))
+            except OSError as exc:
+                if pause is None or not _passagere(exc):
+                    raise
+                _dormir(pause)
+        raise AssertionError("inaccessible")  # pragma: no cover
+
+    def _echange_une_fois(self, chemin, binaire, methode, donnees, entetes) -> tuple[bytes, dict]:
         accept = {"Accept": "application/octet-stream" if binaire else "application/json;odata=nometadata"}
         if self.transport is not None:
             statut, corps, reponse = self.transport(methode, f"{self.base}{chemin}", {**accept, **(entetes or {})},
@@ -150,7 +208,8 @@ class ClientSharePoint:
             if statut == 0:
                 raise AuthentificationRequise("session SharePoint absente ou expirée")
             if statut >= 400:
-                self._erreur(statut, corps.decode("utf-8", errors="replace"), "", chemin)
+                self._erreur(statut, corps.decode("utf-8", errors="replace"), "", chemin,
+                             _attente(reponse))
             return corps, reponse
         requete = urllib.request.Request(f"{self.base}{chemin}", data=donnees, method=methode, headers={
             "Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items()),
@@ -164,12 +223,14 @@ class ClientSharePoint:
                     raise AuthentificationRequise("session SharePoint absente ou expirée")
                 return reponse.read(), dict(reponse.headers.items())
         except urllib.error.HTTPError as exc:
-            self._erreur(exc.code, _corps(exc), exc.reason, chemin)
+            self._erreur(exc.code, _corps(exc), exc.reason, chemin, _attente(dict(exc.headers.items())))
 
     @staticmethod
-    def _erreur(code: int, corps: str, raison, chemin: str):
+    def _erreur(code: int, corps: str, raison, chemin: str, attente_s: float | None = None):
         """Réponse d'erreur de SharePoint → exception parlante (lève toujours)."""
         message = _message_erreur(corps, raison)
+        if code in (429, 502, 503, 504):
+            raise ServeurOccupe(f"SharePoint est occupé ({code}) : nouvel essai", attente_s)
         if code == 403 and "conditionalaccesspolicyenforced" in corps.lower():
             raise TelechargementInterdit(
                 f"téléchargement interdit depuis cet appareil par les stratégies de l'organisation "
@@ -274,8 +335,16 @@ class ClientSharePoint:
 
     def jeton(self, chemin_serveur: str) -> str:
         """Jeton de formulaire (« request digest ») exigé par SharePoint pour écrire."""
-        corps, _ = self._echange(f"{site_de(chemin_serveur)}/_api/contextinfo", methode="POST", donnees=b"")
-        return json.loads(corps.decode("utf-8"))["FormDigestValue"]
+        site = site_de(chemin_serveur)
+        with self._verrou_arbo:
+            memo = self._jetons.get(site)
+            if memo and time.monotonic() - memo[0] < DUREE_JETON_S:
+                return memo[1]
+        corps, _ = self._echange(f"{site}/_api/contextinfo", methode="POST", donnees=b"")
+        jeton = json.loads(corps.decode("utf-8"))["FormDigestValue"]
+        with self._verrou_arbo:
+            self._jetons[site] = (time.monotonic(), jeton)
+        return jeton
 
     def remplacer(self, chemin_fichier: str, contenu: bytes, etag: str) -> None:
         """Remplace le contenu du fichier, **seulement** s'il est encore à la version ``etag``.
@@ -316,25 +385,45 @@ class ClientSharePoint:
         self._echange(f"{site_de(chemin_dossier)}/_api/web/Folders/AddUsingPath(decodedurl='{valeur}')",
                       methode="POST", donnees=b"", entetes={"X-RequestDigest": self.jeton(chemin_dossier)})
 
+    def copier_serveur(self, chemin_fichier: str, chemin_cible: str) -> None:
+        """Copie un fichier SUR le serveur (même site), en remplaçant la cible : aucun octet ne
+        transite par le poste. Raises: FichierVerrouille (cible ouverte / extraite)."""
+        cible = quote(chemin_cible.replace("'", "''"), safe="/")
+        self._echange(self._api(chemin_fichier, "GetFileByServerRelativePath",
+                                f"/copyTo(strnewurl='{cible}',boverwrite=true)"),
+                      methode="POST", donnees=b"", entetes={"X-RequestDigest": self.jeton(chemin_fichier)})
+
+    def lister_arbre(self, chemin_dossier: str, profondeur: int = 3) -> list[str]:
+        """Chemins RELATIFS (« a.pptx », « sous/b.pptx ») des fichiers d'un dossier et de ses sous-dossiers."""
+        res = [f["Name"] for f in self.fichiers(chemin_dossier) if not f["Name"].startswith("~$")]
+        if profondeur > 1:
+            for d in self.dossiers(chemin_dossier):
+                res += [f"{d}/{r}" for r in self.lister_arbre(f"{chemin_dossier}/{d}", profondeur - 1)]
+        return res
+
     def recycler_dossier(self, chemin_dossier: str) -> None:
         """Met le dossier à la **corbeille** du site (restaurable), plutôt que de le supprimer."""
         self._echange(self._api(chemin_dossier, "GetFolderByServerRelativePath", "/recycle()"),
                       methode="POST", donnees=b"", entetes={"X-RequestDigest": self.jeton(chemin_dossier)})
 
-    def telecharger_dossier(self, chemin_dossier: str, destination: str, profondeur: int = 3) -> list[str]:
-        """Télécharge un dossier et ses sous-dossiers (jusqu'à ``profondeur``) dans ``destination``,
-        pour LECTURE seule (pas d'ETag). Retourne les chemins locaux des fichiers."""
+    def telecharger_dossier(self, chemin_dossier: str, destination: str, profondeur: int = 3,
+                            garder=None, arbre: list[str] | None = None) -> list[str]:
+        """Reproduit un dossier (et ses sous-dossiers) dans ``destination``, pour LECTURE seule.
+
+        ``garder(chemin relatif) → bool`` : seuls ces fichiers sont téléchargés ; les autres sont
+        créés VIDES (même nom, même place) — la logique de rangement voit ainsi tout le contenu du
+        dossier (pour ne jamais supprimer un dossier qui contient d'autres PPT) sans télécharger des
+        gigaoctets inutiles. Retourne les chemins locaux des fichiers TÉLÉCHARGÉS."""
         import os
-        os.makedirs(destination, exist_ok=True)
         locaux: list[str] = []
-        for f in self.fichiers(chemin_dossier):
-            if f["Name"].startswith("~$"):
-                continue
-            locaux.append(self.telecharger(f"{chemin_dossier}/{f['Name']}", os.path.join(destination, f["Name"])))
-        if profondeur > 1:
-            for d in self.dossiers(chemin_dossier):
-                locaux += self.telecharger_dossier(f"{chemin_dossier}/{d}", os.path.join(destination, d),
-                                                   profondeur - 1)
+        for rel in (arbre if arbre is not None else self.lister_arbre(chemin_dossier, profondeur)):
+            local = os.path.join(destination, *rel.split("/"))
+            os.makedirs(os.path.dirname(local), exist_ok=True)
+            if garder is None or garder(rel):
+                locaux.append(self.telecharger(f"{chemin_dossier}/{rel}", local))
+            else:
+                open(local, "wb").close()
+        os.makedirs(destination, exist_ok=True)
         return locaux
 
     def arborescence(self, racine: str, forcer: bool = False, age_max_s: float = 600,

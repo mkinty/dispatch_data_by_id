@@ -21,7 +21,7 @@ from openpyxl.utils import get_column_letter
 
 from .constantes import ONGLET_AUDIT, COL_ID_ERR, COL_ID_IMM
 from .excel_rows import (CLES, ExcelErreur, OngletIntrouvable, affichage_modifie, choisir_onglet, cle_de,
-                         repli_premiere_feuille, lire_cellules, formule_pour, _norm)
+                         repli_premiere_feuille, lire_cellules, formule_pour, _norm, norm_id)
 from .onedrive import url_sharepoint
 
 _EN = 1033                 # propriétés NumberFormat / Formula toujours en anglais (sinon « General » est refusé en français)
@@ -765,14 +765,14 @@ def _index_cles_com(ws, entetes, ids, der_lig) -> dict[str, list[int]]:
     for col in CLES:
         if col in besoin and col not in entetes:
             raise ValueError(f"colonne « {col} » absente de l'Excel SharePoint")
-    voulus = {_norm(i) for i in ids}
+    voulus = {norm_id(i) for i in ids}
     res: dict[str, list[int]] = {}
     if der_lig < 2:
         return res
     for col in besoin:
         c = entetes[col]
         for r, v in enumerate(_plat(ws.Range(ws.Cells(2, c), ws.Cells(der_lig, c)).Value), 2):
-            k = _norm(v)
+            k = norm_id(v)
             if k not in voulus or cle_de(k) != col:
                 continue
             if col == COL_ID_IMM:

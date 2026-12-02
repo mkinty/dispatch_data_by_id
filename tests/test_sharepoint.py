@@ -132,6 +132,16 @@ class _FauxSharePoint(http.server.BaseHTTPRequestHandler):
             os.makedirs(corbeille, exist_ok=True)
             shutil.move(local, os.path.join(corbeille, os.path.basename(local)))
             return self._envoyer(200, {})
+        copie = re.match(r"^/copyTo\(strnewurl='(.*)',boverwrite=true\)$", suite)
+        if copie:                                   # copie SUR le serveur (même site)
+            cible = self._local(copie.group(1).replace("''", "'"))
+            if cible in cls.verrouilles:
+                return self._envoyer(423, {"odata.error": {"message": {"value": "The file is locked"}}})
+            if not os.path.isdir(os.path.dirname(cible)):
+                return self._envoyer(404, {"odata.error": {"message": {"value": "dossier cible introuvable"}}})
+            shutil.copyfile(local, cible)
+            cls.versions[cible] = cls.versions.get(cible, 1) + 1
+            return self._envoyer(200, {})
         ajout = re.match(r"^/Files/AddUsingPath\(decodedurl='(.*)',overwrite=true\)$", suite)
         if ajout:
             cible = os.path.join(local, ajout.group(1).replace("''", "'"))
@@ -305,7 +315,8 @@ def test_apercu_et_colonnes_par_lien(connecte):
         a = chemins.calculer_apercu(True, f"{IMM}\nID-3807000000ZZ\nID-3899900000QQ", None, None,
                                     dispo=s.communes_prod(), existe=s.dest_existe)
     statuts = {l[0]: l[3] for l in a["lignes"]}
-    assert statuts == {"38068": "⏳ À mettre à jour", "38070": "❌ Absent de Prod IA", "38999": "❌ Absent de Prod IA"}
+    assert statuts["38068"] == "⏳ À mettre à jour"
+    assert statuts["38070"].startswith("❌ Absent de Prod IA") and statuts["38999"].startswith("❌ Absent de Prod IA")
     cols, fichier, _rapport = detecter_colonnes(LIEN_DEPOT, LIEN_AUDIT)
     assert cols[:3] == ["ID imm", "ID erreur", "Remarque"]
     assert fichier.startswith("https://contoso.sharepoint.com/sites/SNA/Shared%20Documents/Prod%20IA/")
@@ -715,3 +726,121 @@ def test_api_injoignable_directement_connexion_par_le_navigateur(serveur, racine
         assert navs[0].ferme                                      # « Oublier » ferme le navigateur relais
     finally:
         cx.fermer_navigateurs(); cx._CLIENTS.clear(); cx._VERIFIES.clear()
+
+
+# ── Grosses communes (LOT LA POSTE : 2 700 PPT, 5,4 Go) ───────────
+def _telechargements(g, morceau):
+    return [a for a in g.appels if a.startswith("GET") and a.split("?")[0].endswith("/$value") and morceau in a]
+
+
+def _grosse_commune(racine, n=60):
+    pr = os.path.join(racine, "Prod IA", "A deposer", "38068")
+    for k in range(2, n + 1):
+        ppt_babayaga(os.path.join(pr, f"cas_analyse_38068_{k}.pptx"))
+    return pr
+
+
+def test_commune_complete_deux_liens_copie_sur_le_serveur_sans_telechargement(connecte, racine):
+    from dispatch_sna.services.sharepoint.sources import ranger_commune_serveur
+    _grosse_commune(racine, 60)
+    shutil.rmtree(_sp(racine, "analyse"))
+    lignes, log = _journal()
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        stats = ranger_commune_serveur(s, "38068", True, log)
+    assert stats == {"excel": 1, "ppt": 60, "err": 0}, lignes
+    assert _telechargements(connecte, "") == []                  # aucun octet par le poste
+    assert len(os.listdir(_sp(racine, "analyse"))) == 60
+    assert load_workbook(_sp(racine, "audit_38068.xlsx")).active["C2"].value == "NOUVELLE"
+    assert os.path.isdir(os.path.join(racine, "_corbeille", "38068"))
+    assert sum("contextinfo" in a for a in connecte.appels) == 1   # jeton de formulaire gardé
+
+
+def test_commune_complete_un_ppt_ouvert_seul_ce_ppt_echoue(connecte, racine):
+    from dispatch_sna.services.sharepoint.sources import ranger_commune_serveur
+    _grosse_commune(racine, 10)
+    ppt_bp(_sp(racine, "analyse", "cas_analyse_38068_5.pptx"))        # le PPT ouvert existe sur SharePoint
+    connecte.verrouilles.add(_sp(racine, "analyse", "cas_analyse_38068_5.pptx"))
+    lignes, log = _journal()
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        stats = ranger_commune_serveur(s, "38068", True, log)
+    assert stats["ppt"] == 9 and stats["err"] == 1
+    assert any("cas_analyse_38068_5.pptx ouvert par Collègue Martin" in l for l in lignes)
+    assert os.path.isdir(os.path.join(racine, "Prod IA", "A deposer", "38068"))   # conservé
+
+
+def test_commune_complete_ppt_ouvert_remplace_en_co_edition(connecte, racine):
+    from dispatch_sna.services.sharepoint.sources import ranger_commune_serveur
+    connecte.verrouilles.add(_sp(racine, "analyse", "cas_analyse_38068_1.pptx"))
+    pp = _FauxPowerPoint()
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        stats = ranger_commune_serveur(s, "38068", True, _journal()[1], ppt=pp)
+    assert stats["err"] == 0 and pp.appels[0][0] == "remplacer"
+
+
+def test_racine_sans_dossiers_dep_communes_directement_dessous(connecte, racine):
+    """Racine = audit_SNA/DepLAPOSTE contenant directement 01283/… (pas de Dep01)."""
+    from dispatch_sna.services.sharepoint.sources import ranger_commune_serveur
+    with Sources(LIEN_DEPOT, LIEN_AUDIT + "/Dep38") as s:
+        assert s.dest_existe("38068")
+        stats = ranger_commune_serveur(s, "38068", False, _journal()[1])
+    assert stats["err"] == 0 and stats["ppt"] == 1
+
+
+def test_par_id_seuls_l_excel_et_les_ppt_concernes_sont_telecharges(connecte, racine):
+    _grosse_commune(racine, 40)
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        stats, lignes = _ranger(s, [IMM], "remplacer", ["Remarque"])
+    assert stats["err"] == 0 and stats["ppt"] == 1, lignes
+    venus = [a.split("decodedurl='")[1].split("'")[0].rsplit("/", 1)[-1]
+             for a in _telechargements(connecte, "Prod IA")]
+    assert sorted(venus) == ["audit_38068.xlsx", "cas_analyse_38068_1.pptx"]     # pas les 39 autres PPT
+    # Les autres PPT restent dans Prod IA : le dossier n'est PAS mis à la corbeille
+    assert os.path.isdir(os.path.join(racine, "Prod IA", "A deposer", "38068"))
+    assert any("autre(s) ID" in l or "conservé" in l for l in lignes)
+
+
+def test_erreur_passagere_du_navigateur_reessayee(monkeypatch):
+    """« Failed to fetch » (navigateur relais), 429 : réessayés au lieu de faire échouer la commune."""
+    monkeypatch.setattr(rest, "_dormir", lambda s: None)
+    reponses = [OSError("le navigateur n'a pas pu joindre SharePoint : TypeError: Failed to fetch"),
+                (429, b"{}", {"Retry-After": "2"}), (200, b'{"Exists": true}', {})]
+
+    def transport(*a):
+        r = reponses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    c = rest.ClientSharePoint(HOTE, {}, transport=transport)
+    assert c.dossier_existe(AUDIT) and reponses == []
+    c2 = rest.ClientSharePoint(HOTE, {}, transport=lambda *a: (404, b"{}", {}))
+    assert not c2.dossier_existe(AUDIT)                         # réponse définitive : pas de réessai
+
+
+def test_erreur_passagere_qui_persiste_finit_par_remonter(monkeypatch):
+    monkeypatch.setattr(rest, "_dormir", lambda s: None)
+    appels = []
+
+    def transport(*a):
+        appels.append(1)
+        raise OSError("TypeError: Failed to fetch")
+    with pytest.raises(OSError, match="Failed to fetch"):
+        rest.ClientSharePoint(HOTE, {}, transport=transport).dossier_existe(AUDIT)
+    assert len(appels) == len(rest.PAUSES_REESSAI) + 1
+
+
+def test_formats_id_imm_la_poste():
+    from dispatch_sna.services.error_ids import est_id_imm, extraire_ids_imm
+    t = "ID imm\nIMB/01283/X/03NQ\nID-0128300001PH\nIMB-05023-AAACW\n01283_12\nIMB/2A004/X/0199"
+    assert extraire_ids_imm(t) == {"01283": ["IMB/01283/X/03NQ", "ID-0128300001PH"], "05023": ["IMB-05023-AAACW"],
+                                   "2A004": ["IMB/2A004/X/0199"]}
+    assert est_id_imm("IMB/01283/X/03NQ") and not est_id_imm("01283_12") and not est_id_imm("IMB/01283")
+
+
+def test_rattachement_par_lien_seul_l_excel_est_telecharge(connecte, racine):
+    from dispatch_sna.services.chemins import rattacher_ids
+    _grosse_commune(racine, 20)
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        g, d = rattacher_ids({"38099": [IMM]}, s.communes_prod(), s.excel_prod)
+    assert g == {"38068": [IMM]} and d == {IMM: ("38099", "38068")}
+    assert [a.split("decodedurl='")[1].split("'")[0].rsplit("/", 1)[-1]
+            for a in _telechargements(connecte, "Prod IA")] == ["audit_38068.xlsx"]
