@@ -741,7 +741,8 @@ class App(tk.Tk):
         if f is not None:
             try:
                 with self._journal_verrou:
-                    f.write(msg + "\n")
+                    heure = _time.strftime("%H:%M:%S")
+                    f.write("".join(f"{heure}  {l}\n" for l in msg.split("\n")))
             except Exception:
                 pass
     def _log_lot(self, lot):
@@ -897,7 +898,10 @@ class App(tk.Tk):
             try:
                 if sp_cx.est_lien(demande["prod"]) or sp_cx.est_lien(demande["root"]):
                     with Sources(demande["prod"], demande["root"]) as src:      # inventaire par l'API
-                        boite["r"] = calculer_apercu(**demande, dispo=src.communes_prod(), existe=src.dest_existe)
+                        dispo = src.communes_prod()
+                        voulues = (list(extraire_ids_imm(demande["texte"])) if demande["par_ids"] else list(dispo))
+                        src.verifier_destinations(voulues)
+                        boite["r"] = calculer_apercu(**demande, dispo=dispo, existe=src.dest_existe)
                 else:
                     boite["r"] = calculer_apercu(**demande)
             except Exception as e: boite["r"] = {"erreur": str(e)}
@@ -1142,6 +1146,7 @@ class App(tk.Tk):
             # dans les Excel des communes présentes (ligne rattachée à une commune voisine).
             g2, deplaces = rattacher_ids(groupes, dispo, src.excel_prod)
             c2 = list(g2)
+            src.verifier_destinations([c for c in c2 if c in dispo])
             return (src, dispo, [c for c in c2 if c not in dispo],
                     [c for c in c2 if c in dispo and not src.dest_existe(c)], g2, c2, deplaces)
         self._en_fond(f"🔄 Vérification des dossiers de {len(codes)} commune(s)…", verifier,
@@ -1394,6 +1399,8 @@ class App(tk.Tk):
         Tkinter (var_supp.get()) depuis un autre fil que celui de l'interface peut planter l'outil."""
         if not (supprimer and self.cfg.get("supp_adeposer", True)): return
         src.supprimer_si_vide(self._log)
+        if getattr(src, "prod_supprime", False):
+            self._state["prod_supprime"] = True       # affiché par _finish, dans le fil de l'interface
 
     @staticmethod
     def _raison_sharepoint(e):
@@ -1423,6 +1430,11 @@ class App(tk.Tk):
 
     def _finish(self, tot):
         el=tot.get("_el",0); self._t_start=None
+        if self._state.get("prod_supprime") and self._mode("prod") == "sharepoint":
+            sp_cx.oublier_lien(self._valeur("prod"))
+            self._src["prod"]["erreur"] = ("dossier du lot mis à la corbeille du site (vide) — collez le lien du "
+                                           "prochain lot, puis « 🔗 Se connecter »")
+            self._maj_source("prod")
         self._fermer_journal()
         if self._journal_chemin:
             self._log_lot([(f"📄 Journal complet : {self._journal_chemin}", C_ACCENT)])

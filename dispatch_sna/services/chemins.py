@@ -3,7 +3,7 @@ import os
 import re
 import shutil
 
-from .constantes import DEP_PREFIX, AUDIT_PREFIX, COL_ID_ERR, COL_ID_IMM, LOG_WARN, LOG_ERR
+from .constantes import DEP_PREFIX, AUDIT_PREFIX, COL_ID_ERR, COL_ID_IMM, LOG_INFO, LOG_WARN, LOG_ERR
 from .excel_rows import lire_entetes
 from .fichiers_cloud import copier
 
@@ -165,8 +165,24 @@ def lister_communes_prod(prod_ia):
                 res[com] = full
     return res
 
+def dossier_protege(chemin) -> str:
+    """Raison de ne JAMAIS supprimer ce dossier « À déposer », ou "" : le dossier parent « Prod IA »
+    (il contient tous les lots), ou la racine d'une bibliothèque / d'un disque."""
+    morceaux = [m for m in re.split(r"[\\/]+", str(chemin).strip()) if m]
+    nom = morceaux[-1] if morceaux else ""
+    if nom.strip().casefold() in ("prod ia", "prod_ia", "prodia"):
+        return "c'est le dossier « Prod IA » lui-même (il contient tous les lots) : seul un dossier de lot est supprimé"
+    if len(morceaux) <= 3 and (str(chemin).startswith("/") or ":" in (morceaux[0] if morceaux else "")):
+        return "dossier trop haut dans l'arborescence (racine d'une bibliothèque ou d'un disque)"
+    return ""
+
+
 def supprimer_si_vide(prod_ia, log_fn):
     """Supprime le dossier "À déposer" entier s'il ne contient plus de dossier commune."""
+    refus = dossier_protege(prod_ia)
+    if refus:
+        log_fn(f"\nℹ️ '{os.path.basename(prod_ia.rstrip(chr(92) + '/'))}' conservé : {refus}", LOG_INFO)
+        return
     try:
         restant = [d for d in os.listdir(prod_ia)
                    if os.path.isdir(os.path.join(prod_ia, d))]

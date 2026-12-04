@@ -844,3 +844,75 @@ def test_rattachement_par_lien_seul_l_excel_est_telecharge(connecte, racine):
     assert g == {"38068": [IMM]} and d == {IMM: ("38099", "38068")}
     assert [a.split("decodedurl='")[1].split("'")[0].rsplit("/", 1)[-1]
             for a in _telechargements(connecte, "Prod IA")] == ["audit_38068.xlsx"]
+
+
+# ── Dossier « À déposer » (le lot) supprimé une fois vide ─────────
+def test_lot_vide_mis_a_la_corbeille_apres_rangement(connecte, racine):
+    from dispatch_sna.services.sharepoint.sources import ranger_commune_serveur
+    lignes, log = _journal()
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        assert ranger_commune_serveur(s, "38068", True, log)["err"] == 0
+        s.supprimer_si_vide(log)
+        assert s.prod_supprime
+    assert not os.path.exists(os.path.join(racine, "Prod IA", "A deposer"))
+    assert os.path.isdir(os.path.join(racine, "_corbeille", "A deposer"))            # restaurable
+    assert any("« A deposer » mis à la corbeille du site (vide" in l for l in lignes)
+
+
+def test_lot_non_vide_conserve(connecte, racine):
+    os.makedirs(os.path.join(racine, "Prod IA", "A deposer", "38070"))
+    lignes, log = _journal()
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        s.supprimer_si_vide(log)
+        assert not s.prod_supprime
+    assert os.path.isdir(os.path.join(racine, "Prod IA", "A deposer"))
+    assert any("conservé (2 dossier(s) non rangé(s) : 38068, 38070)" in l for l in lignes)
+
+
+def test_dossier_prod_ia_lui_meme_jamais_supprime(connecte, racine):
+    shutil.rmtree(os.path.join(racine, "Prod IA", "A deposer"))
+    lignes, log = _journal()
+    lien = "https://contoso.sharepoint.com/sites/SNA/Shared%20Documents/Prod%20IA"
+    with Sources(lien, LIEN_AUDIT) as s:
+        s.supprimer_si_vide(log)
+    assert os.path.isdir(os.path.join(racine, "Prod IA"))
+    assert any("« Prod IA » lui-même" in l for l in lignes)
+
+
+# ── Lenteur : destination trouvée directement, nouveaux essais visibles ──
+def test_destination_trouvee_sans_parcourir_toute_la_racine(connecte, racine):
+    from dispatch_sna.services.sharepoint.sources import ranger_commune_serveur
+    for dep in range(1, 40):                                     # grosse racine
+        os.makedirs(os.path.join(racine, "Audit", f"Dep{dep:02d}", f"{dep:02d}001"), exist_ok=True)
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        assert ranger_commune_serveur(s, "38068", False, _journal()[1])["err"] == 0
+    assert not [a for a in connecte.appels if "$expand=Files" in a]        # aucun parcours complet
+
+
+def test_nouveaux_essais_affiches_dans_le_journal(serveur, racine, monkeypatch):
+    from dispatch_sna.services.sharepoint.sources import ranger_commune_serveur
+    srv, _ = serveur
+    monkeypatch.setattr(rest, "_dormir", lambda s: None)
+    occupe = {"n": 0}
+    import urllib.request, urllib.error
+
+    def transport(methode, url, entetes, donnees, delai):
+        if "copyTo" in url and occupe["n"] < 3:
+            occupe["n"] += 1
+            return 429, b"{}", {"Retry-After": "1"}
+        r = urllib.request.Request(url, data=donnees, method=methode, headers={**entetes, "Cookie": "FedAuth=valide"})
+        try:
+            with urllib.request.urlopen(r, timeout=delai) as rep:
+                return rep.status, rep.read(), dict(rep.headers.items())
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), dict(e.headers.items())
+    cx.enregistrer_client(rest.ClientSharePoint(HOTE, {}, base=f"http://127.0.0.1:{srv.server_port}", transport=transport))
+    try:
+        lignes, log = _journal()
+        with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+            stats = ranger_commune_serveur(s, "38068", False, log)
+        assert stats["err"] == 0
+        assert any("3 nouvel(s) essai(s) automatique(s)" in l for l in lignes)
+        assert any("PPT →" in l and " s par PPT" in l for l in lignes)              # durée affichée
+    finally:
+        cx._CLIENTS.clear()

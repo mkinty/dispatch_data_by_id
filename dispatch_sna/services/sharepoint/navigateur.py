@@ -115,10 +115,15 @@ class NavigateurPilote:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if not self.visible else 0,
         )
         limite = time.monotonic() + self.delai_demarrage_s
+        self._detache = False
         while time.monotonic() < limite:
-            if self.processus.poll() is not None:
+            code = self.processus.poll()
+            if code is not None and code != 0:
                 raise NavigateurIndisponible(
                     "le navigateur s'est arrêté au démarrage (profil déjà ouvert dans une autre fenêtre ?)")
+            # Code 0 : le lanceur d'Edge a passé la main à un autre processus (démarrage rapide…) ;
+            # le navigateur tourne quand même : on le suit par son port de débogage.
+            self._detache = code == 0
             try:
                 with open(fichier_port, encoding="utf-8") as f:
                     self.port = int(f.readline().strip())
@@ -130,7 +135,17 @@ class NavigateurPilote:
         raise NavigateurIndisponible(f"le navigateur n'a pas répondu en {self.delai_demarrage_s:.0f} s")
 
     def ouvert(self) -> bool:
-        return self.processus is not None and self.processus.poll() is None
+        if self.processus is None:
+            return False
+        if self.processus.poll() is None:
+            return True
+        if getattr(self, "_detache", False) and self.port:      # lanceur détaché : le port fait foi
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=2):
+                    return True
+            except OSError:
+                return False
+        return False
 
     def _version(self) -> dict:
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=5) as reponse:
@@ -177,9 +192,14 @@ class NavigateurPilote:
         """
         if not self.ouvert():
             raise NavigateurFerme("fenêtre du navigateur fermée : reconnectez-vous (« Se connecter »)")
-        page = self.page_sur(hote)
-        if page is None:
-            raise NavigateurFerme("plus aucune page SharePoint dans le navigateur : reconnectez-vous")
+        memo = getattr(self, "_page_memo", None)
+        if memo and memo[0] == hote and time.monotonic() - memo[2] < 30:
+            page = memo[1]
+        else:
+            page = self.page_sur(hote)
+            if page is None:
+                raise NavigateurFerme("plus aucune page SharePoint dans le navigateur : reconnectez-vous")
+            self._page_memo = (hote, page, time.monotonic())
         entetes = {k: v for k, v in (entetes or {}).items() if k.lower() not in _ENTETES_INTERDITS}
         corps = base64.b64encode(donnees).decode("ascii") if donnees is not None else None
         script = _SCRIPT_FETCH % (json.dumps(url), json.dumps(methode), json.dumps(entetes), json.dumps(corps))
@@ -194,6 +214,7 @@ class NavigateurPilote:
                     raise NavigateurFerme("fenêtre du navigateur fermée : reconnectez-vous") from exc
                 if time.monotonic() < limite:          # page en cours de navigation
                     time.sleep(0.5)
+                    self._page_memo = None
                     page = self.page_sur(hote) or page
                     continue
                 raise OSError(f"le navigateur n'a pas répondu ({exc})") from exc
@@ -240,7 +261,10 @@ class NavigateurPilote:
                 self.processus.wait(10)
             except subprocess.TimeoutExpired:
                 pass
-        if self.ouvert():
+            fin = time.monotonic() + 10
+            while getattr(self, "_detache", False) and time.monotonic() < fin and self.ouvert():
+                time.sleep(0.2)
+        if self.ouvert() and self.processus.poll() is None:
             self.processus.terminate()
             try:
                 self.processus.wait(5)

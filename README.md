@@ -223,6 +223,11 @@ traitement (diagnostic).
 
 ## Grosses communes et lots LA POSTE
 
+- **Dossier « À déposer » (le lot) supprimé une fois vide**, aussi sur SharePoint. Il est alors mis à la **corbeille du site**, restaurable 93 jours. Il est conservé tant qu'il reste des dossiers commune, la liste est alors donnée. **Jamais** le dossier « Prod IA » lui-même, qui contient tous les lots, ni la racine d'une bibliothèque ou d'un disque. Après la suppression, la ligne « Dossier À déposer » invite à coller le lien du prochain lot.
+- **Destination d'une commune** : l'outil interroge directement `<racine>/DepXX/<commune>` (puis `<racine>/<commune>`) au lieu de parcourir toute la racine `audit_SNA`. Au-delà de 40 communes à vérifier (aperçu d'un gros lot), un seul parcours est fait.
+- **Où passe le temps** : le journal donne la durée du rangement des PPT de chaque commune (et le temps par PPT), ainsi que le nombre de nouveaux essais automatiques (SharePoint qui ralentit, 429). Le **journal complet** (`rapports/journal_…txt`) est horodaté ligne par ligne.
+- **Navigateur Edge** : si le lanceur d'Edge passe la main à un autre processus (démarrage rapide), l'outil le suit par son port de débogage au lieu de conclure à un arrêt.
+
 - **Commune complète, deux liens SharePoint** : chaque fichier est **copié sur le serveur** (copie SharePoint, 6 à la fois). Rien ne transite par le poste. Mesuré à l'échelle de la commune 01283 (2 716 fichiers, 5,4 Go) : environ 1 min 20, même en passant par le navigateur. Avant, tout le dossier était téléchargé puis renvoyé. Les erreurs sont comptées fichier par fichier, l'avancement est affiché tous les 250 PPT, et le dossier Prod IA n'est mis à la corbeille que si tout est copié. Relancer ne recopie que ce qui est nécessaire, sans risque.
 - **Mise à jour par ID imm avec une source « À déposer » par lien** : seuls l'Excel et les PPT des ID erreur concernés sont téléchargés (4 fichiers au lieu de 2 716 pour 3 ID). Les autres fichiers sont reproduits vides, pour que l'outil sache qu'il reste d'autres PPT et ne supprime jamais le dossier à tort.
 - **Erreurs passagères réessayées** : « Failed to fetch » du navigateur, délai dépassé, SharePoint occupé (429/503). Il y a 4 nouveaux essais, avec des pauses croissantes ou celle demandée par SharePoint.

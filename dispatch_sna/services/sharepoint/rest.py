@@ -165,6 +165,7 @@ class ClientSharePoint:
         en-têtes)`` — les requêtes passent alors par le navigateur (cf. ``NavigateurPilote.requete``)
         au lieu d'aller directement à SharePoint (poste dont le proxy / l'inspection SSL bloque l'outil)."""
         self.transport = transport
+        self.reessais = 0            # nouveaux essais faits (affichés : cause de lenteur)
         self.reessayer = True        # erreurs passagères réessayées (coupé pendant la connexion : diagnostic rapide)
         self.hote = hote.lower()
         self.cookies = dict(cookies)
@@ -193,10 +194,12 @@ class ClientSharePoint:
             except ServeurOccupe as exc:
                 if pause is None:
                     raise
+                self.reessais += 1
                 _dormir(max(pause, exc.attente_s or 0))
             except OSError as exc:
                 if pause is None or not _passagere(exc):
                     raise
+                self.reessais += 1
                 _dormir(pause)
         raise AssertionError("inaccessible")  # pragma: no cover
 

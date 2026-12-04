@@ -64,7 +64,9 @@ class Sources:
         self._prod_serveur: dict[str, tuple[str, str]] | None = None   # commune → (chemin serveur, nom)
         self._dest: dict[str, tuple[str, list[dict]]] | None = None     # commune → (chemin serveur, fichiers)
         self.session_expiree = ""
+        self.prod_supprime = False        # le dossier « À déposer » a été mis à la corbeille (vide)
         self._excels_prod: dict[str, str | None] = {}
+        self._dest_une: dict[str, tuple | None] = {}      # commune → destination (vérifiée une à une)
 
     # ── Cycle de vie ──────────────────────────────────────────────
     def __enter__(self):
@@ -134,10 +136,40 @@ class Sources:
                     self._dest.setdefault(d.upper(), (f"{racine}/{d}", contenu.get(d, [])))
         return self._dest
 
+    def _destination(self, commune: str):
+        """(chemin serveur, fichiers) du dossier de la commune, ou None. Interroge DIRECTEMENT
+        <racine>/DepXX/<commune> puis <racine>/<commune> (1 à 2 petites requêtes) au lieu de parcourir
+        toute la racine (des dizaines de grosses requêtes sur un vrai SharePoint). Gardé en mémoire."""
+        c = commune.upper()
+        if self._dest is not None:
+            return self._dest.get(c)
+        if c not in self._dest_une:
+            racine, trouve = self.root_lien.chemin, None
+            for chemin in (f"{racine}/{chemins.get_dep(c)}/{c}", f"{racine}/{c}"):
+                try:
+                    trouve = (chemin, self.client_root.fichiers(chemin))
+                    break
+                except FileNotFoundError:
+                    continue
+            self._dest_une[c] = trouve
+        return self._dest_une[c]
+
+    def verifier_destinations(self, communes) -> None:
+        """Prépare dest_existe pour beaucoup de communes : au-delà de SEUIL_SCAN, un seul parcours de
+        la racine ; en deçà, une vérification directe par commune, en parallèle."""
+        if not self.root_lien or self._dest is not None:
+            return
+        communes = [c for c in communes if c.upper() not in self._dest_une]
+        if len(communes) > SEUIL_SCAN:
+            self._destinations()
+        elif communes:
+            with ThreadPoolExecutor(max_workers=min(8, len(communes))) as pool:
+                list(pool.map(self._destination, communes))
+
     def dest_existe(self, commune: str) -> bool:
         if not self.root_lien:
             return os.path.isdir(chemins.dossier_commune(self.root_texte, commune))
-        return commune.upper() in self._destinations()
+        return self._destination(commune) is not None
 
     def excel_prod(self, commune: str):
         """Excel audit Prod IA d'une commune, en local (téléchargé seul pour un lien ; gardé)."""
@@ -159,11 +191,29 @@ class Sources:
         return self._excels_prod[commune]
 
     def supprimer_si_vide(self, log_fn) -> None:
-        if self.prod_lien:
-            log_fn("\nℹ️ Dossier « À déposer » sur SharePoint : jamais supprimé par l'outil (seuls les "
-                   "dossiers commune rangés sont mis à la corbeille du site)", "#7d8aa5")
+        """Dossier « À déposer » (le lot) : supprimé une fois vide de dossiers commune, comme en local —
+        sur SharePoint, mis à la CORBEILLE du site (restaurable 93 jours)."""
+        if not self.prod_lien:
+            chemins.supprimer_si_vide(self.prod_texte, log_fn)
             return
-        chemins.supprimer_si_vide(self.prod_texte, log_fn)
+        racine = self.prod_lien.chemin
+        nom = racine.rsplit("/", 1)[-1]
+        refus = chemins.dossier_protege(racine)
+        if refus:
+            log_fn(f"\nℹ️ « {nom} » conservé : {refus}", "#7d8aa5")
+            return
+        try:
+            restants = self.client_prod.dossiers(racine)
+            if restants:
+                log_fn(f"\n⚠️ « {nom} » conservé ({len(restants)} dossier(s) non rangé(s) : "
+                       f"{', '.join(restants[:10])}{' …' if len(restants) > 10 else ''})", "#ffc05a")
+                return
+            self.client_prod.recycler_dossier(racine)
+            log_fn(f"\n🗑️  Dossier SharePoint « {nom} » mis à la corbeille du site (vide, restaurable) — "
+                   "prêt pour un nouveau dépôt : collez le lien du prochain lot", "#ffc05a")
+            self.prod_supprime = True
+        except Exception as e:   # noqa: BLE001
+            log_fn(f"\n⚠️ Dossier SharePoint « {nom} » non supprimé : {_court(e)}", "#ffc05a")
 
     # ── Préparation d'une commune ─────────────────────────────────
     def preparer(self, commune: str, ids=None, ppt_mode=None, excel=True, ppt=None) -> "Chantier":
@@ -216,7 +266,7 @@ class Chantier:
         return os.path.join(self.root_sp, chemins.get_dep(self.commune), self.commune)
 
     def _preparer_destination(self, ids, ppt_mode, excel):
-        dest = self.s._destinations().get(self.commune.upper())
+        dest = self.s._destination(self.commune)
         if dest is None:
             return                                  # pas de dossier : ranger_* le signalera
         self._dst_serveur, fichiers = dest
@@ -451,7 +501,8 @@ class Chantier:
 
 
 # ── Commune complète, de SharePoint à SharePoint : copie SUR le serveur ─────
-PARALLELES_COPIE = 6          # copies simultanées (SharePoint limite le débit au-delà)
+PARALLELES_COPIE = 8          # copies simultanées (SharePoint limite le débit au-delà : 429, réessayé)
+SEUIL_SCAN = 40               # au-delà de N communes à vérifier, un seul parcours de la racine
 PAS_AVANCEMENT = 250          # un message d'avancement tous les N PPT
 
 
@@ -475,8 +526,11 @@ def ranger_commune_serveur(sources: "Sources", commune: str, supprimer: bool, lo
     cp, cr = sources.client_prod, sources.client_root
     dep = chemins.get_dep(commune)
     src = sources._prod_serveur_charge()[commune][0]
+    import time as _t
+    debut = _t.monotonic()
+    reessais_avant = cp.reessais + (cr.reessais if cr is not cp else 0)
     phase("verif", "run")
-    dest = sources._destinations().get(commune.upper())
+    dest = sources._destination(commune)
     if dest is None:
         log_fn(f"  ❌ Destination introuvable sur SharePoint : {dep}/{commune}", LOG_ERR)
         log_fn("     → dossier laissé dans Prod IA (non supprimé)", LOG_WARN)
@@ -562,7 +616,13 @@ def ranger_commune_serveur(sources: "Sources", commune: str, supprimer: bool, lo
                     log_fn(f"    … {faits}/{len(ppts)} PPT traités", LOG_INFO)
         with ThreadPoolExecutor(max_workers=PARALLELES_COPIE) as pool:
             list(pool.map(copier_ppt, ppts))
-    log_fn(f"  🖼️  {stats['ppt']} PPT → {dep}/{commune}/{PPT_FOLDER}/", LOG_OK)
+    duree = _t.monotonic() - debut
+    log_fn(f"  🖼️  {stats['ppt']} PPT → {dep}/{commune}/{PPT_FOLDER}/ ({_duree(duree)}"
+           + (f", {duree / max(1, len(ppts)):.1f} s par PPT" if ppts else "") + ")", LOG_OK)
+    reessais = cp.reessais + (cr.reessais if cr is not cp else 0) - reessais_avant
+    if reessais:
+        log_fn(f"    ⏳ {reessais} nouvel(s) essai(s) automatique(s) : SharePoint a ralenti ou refusé un instant "
+               "des requêtes (429 « trop de requêtes » / réseau) — c'est la cause principale de lenteur", LOG_WARN)
     phase("ppt", "ok" if stats["err"] == err_avant else "err")
 
     phase("nettoyage", "run")
@@ -583,6 +643,11 @@ def ranger_commune_serveur(sources: "Sources", commune: str, supprimer: bool, lo
             log_fn(f"  ⚠️ Dossier Prod IA/{commune} non mis à la corbeille : {_court(e)}", LOG_WARN)
             phase("nettoyage", "err")
     return stats
+
+
+def _duree(s: float) -> str:
+    s = int(round(s))
+    return f"{s} s" if s < 60 else f"{s // 60} min {s % 60:02d} s"
 
 
 def _court(e) -> str:
