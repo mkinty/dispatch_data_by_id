@@ -43,6 +43,16 @@ class _FauxSharePoint(http.server.BaseHTTPRequestHandler):
     avant_ecriture = None
     ignorer_ecritures = False      # simule un serveur qui « perd » l'écriture (relecture)
     appels: list = []
+    seuil = None                   # « seuil d'affichage de liste » (5 000 sur le vrai SharePoint)
+    page = 3                       # éléments par page de RenderListDataAsStream
+
+    def _trop_gros(self, local):
+        return type(self).seuil is not None and os.path.isdir(local) and len(os.listdir(local)) > type(self).seuil
+
+    def _refus_seuil(self):
+        return self._envoyer(500, {"odata.error": {"code": "-2147024860, Microsoft.SharePoint.SPQueryThrottledException",
+                                                   "message": {"value": "L’opération tentée est interdite, car elle "
+                                                               "dépasse le seuil d’affichage de liste."}}})
 
     def log_message(self, *a):
         pass
@@ -99,6 +109,8 @@ class _FauxSharePoint(http.server.BaseHTTPRequestHandler):
             return self._envoyer(404, {"odata.error": {"message": {"value": "introuvable"}}})
         if suite == "":
             return self._envoyer(200, {"Exists": True})
+        if suite in ("/Files", "/Folders") and self._trop_gros(local):
+            return self._refus_seuil()
         if suite == "/Files":
             return self._envoyer(200, {"value": _fichiers(local)})
         if suite == "/Folders":
@@ -123,10 +135,25 @@ class _FauxSharePoint(http.server.BaseHTTPRequestHandler):
         if dossier:
             os.makedirs(self._local(dossier.group(1)), exist_ok=True)
             return self._envoyer(200, {})
+        flux = re.match(r"^/sites/SNA/_api/web/GetList\(@l\)/RenderListDataAsStream\?@l='(.*?)'(?:&(.*))?$",
+                        unquote(self.path))
+        if flux:                                    # lecture PAR PAGES (contourne le seuil)
+            assert "RowLimit Paged='TRUE'" in json.loads(corps)["parameters"]["ViewXml"]
+            local = self._local(json.loads(corps)["parameters"]["FolderServerRelativeUrl"])
+            noms = sorted(os.listdir(local))
+            debut = int(dict(x.split("=") for x in (flux.group(2) or "").split("&") if x).get("PageFirstRow", 1)) - 1
+            tranche = noms[debut:debut + cls.page]
+            rep = {"Row": [{"FileLeafRef": n, "FSObjType": "1" if os.path.isdir(os.path.join(local, n)) else "0",
+                            "Modified": "04/12/2026 15:03"} for n in tranche]}
+            if debut + cls.page < len(noms):
+                rep["NextHref"] = f"?Paged=TRUE&p_ID={debut + cls.page}&PageFirstRow={debut + cls.page + 1}"
+            return self._envoyer(200, rep)
         a = self._analyser()
         if not a:
             return self._envoyer(400, {})
         m, local, suite, _q = a
+        if suite == "/recycle()" and self._trop_gros(local):
+            return self._refus_seuil()
         if suite == "/recycle()":
             corbeille = os.path.join(self.racine, "_corbeille")
             os.makedirs(corbeille, exist_ok=True)
@@ -206,7 +233,7 @@ def racine(tmp_path):
 def serveur(racine):
     g = type("Faux", (_FauxSharePoint,), {"racine": racine, "versions": {}, "verrouilles": set(),
                                           "extraits": {}, "avant_ecriture": None, "appels": [],
-                                          "ignorer_ecritures": False})
+                                          "ignorer_ecritures": False, "seuil": None})
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), g)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv, g
@@ -916,3 +943,38 @@ def test_nouveaux_essais_affiches_dans_le_journal(serveur, racine, monkeypatch):
         assert any("PPT →" in l and " s par PPT" in l for l in lignes)              # durée affichée
     finally:
         cx._CLIENTS.clear()
+
+
+# ── Seuil d'affichage de liste (dossiers de plus de 5 000 éléments) ──
+def test_gros_dossier_liste_par_pages(connecte, racine):
+    """SharePoint refuse de lister d'un bloc un dossier au-delà du seuil (500 « seuil d'affichage
+    de liste ») : l'outil relit le dossier par pages, sans rien perdre."""
+    pr = os.path.join(racine, "Prod IA", "A deposer", "38068")
+    for k in range(2, 9):
+        shutil.copyfile(os.path.join(pr, "cas_analyse_38068_1.pptx"), os.path.join(pr, f"cas_analyse_38068_{k}.pptx"))
+    os.makedirs(os.path.join(pr, "sous"))
+    connecte.seuil = 5
+    client = cx.client_pour(LIEN_DEPOT)
+    noms = [f["Name"] for f in client.fichiers(DEPOT + "/38068")]
+    assert noms == sorted(n for n in os.listdir(pr) if os.path.isfile(os.path.join(pr, n)))
+    assert len(noms) == 9 and client.dossiers(DEPOT + "/38068") == ["sous"]
+    assert any("RenderListDataAsStream" in a for a in connecte.appels)
+    with pytest.raises(rest.SeuilListe):
+        rest.ClientSharePoint._erreur(500, json.dumps({"odata.error": {"code": "-2147024860, Microsoft.SharePoint."
+                                       "SPQueryThrottledException", "message": {"value": "x"}}}), "", "/x")
+
+
+def test_rangement_serveur_gros_dossier(connecte, racine):
+    """Commune de plus de 5 000 PPT (ici, seuil réduit à 5) : listée par pages, tout est copié,
+    puis le dossier est vidé fichier par fichier et mis à la corbeille."""
+    from dispatch_sna.services.sharepoint.sources import ranger_commune_serveur
+    pr = os.path.join(racine, "Prod IA", "A deposer", "38068")
+    for k in range(2, 13):
+        shutil.copyfile(os.path.join(pr, "cas_analyse_38068_1.pptx"), os.path.join(pr, f"cas_analyse_38068_{k}.pptx"))
+    connecte.seuil = 5
+    lignes, log = _journal()
+    with Sources(LIEN_DEPOT, LIEN_AUDIT) as s:
+        stats = ranger_commune_serveur(s, "38068", True, log)
+    assert stats == {"excel": 1, "ppt": 12, "err": 0}, lignes
+    assert len(os.listdir(_sp(racine, "analyse"))) == 12
+    assert not os.path.exists(pr), lignes

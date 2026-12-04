@@ -109,6 +109,23 @@ def _attente(entetes: dict | None) -> float | None:
     return None
 
 
+class SeuilListe(OSError):
+    """« Seuil d'affichage de liste » : SharePoint refuse une requête qui porte sur plus de
+    5 000 éléments d'un coup (ex. lister les fichiers d'un dossier de 6 000 PPT). Contourné par une
+    lecture PAR PAGES (:meth:`ClientSharePoint._lister_gros_dossier`), comme l'affichage SharePoint."""
+
+
+SEUIL_LISTE = 5000
+PAGE_LISTE = 2000                   # éléments par page (≤ 5 000) pour la lecture d'un gros dossier
+_MOTIFS_SEUIL = ("spquerythrottledexception", "-2147024860", "seuil d'affichage", "seuil d’affichage",
+                 "list view threshold")
+
+
+def _est_seuil(corps: str, message: str) -> bool:
+    texte = f"{corps} {message}".lower()
+    return any(m in texte for m in _MOTIFS_SEUIL)
+
+
 class VersionModifiee(RuntimeError):
     """Le fichier a été enregistré par quelqu'un d'autre depuis sa lecture (``If-Match``)."""
 
@@ -248,6 +265,9 @@ class ClientSharePoint:
             ) from None
         if code == 404:
             raise FileNotFoundError(f"introuvable sur SharePoint : {chemin}") from None
+        if _est_seuil(corps, message):
+            raise SeuilListe(f"plus de {SEUIL_LISTE} éléments d'un coup : SharePoint refuse (seuil d'affichage "
+                             f"de liste) — {message}") from None
         raise OSError(f"SharePoint a répondu {code} : {message}") from None
 
     def _api(self, chemin_serveur: str, ressource: str, suite: str = "") -> str:
@@ -271,22 +291,63 @@ class ClientSharePoint:
             raise FileNotFoundError(f"dossier introuvable sur SharePoint : {chemin_serveur}")
 
     def dossiers(self, chemin_serveur: str) -> list[str]:
-        donnees = self._json(self._api(chemin_serveur, "GetFolderByServerRelativePath",
-                                       "/Folders?$select=Name&$top=5000"))
+        try:
+            donnees = self._json(self._api(chemin_serveur, "GetFolderByServerRelativePath",
+                                           "/Folders?$select=Name&$top=5000"))
+        except SeuilListe:                       # dossier de plus de 5 000 éléments : lecture par pages
+            return sorted(e["Name"] for e in self._lister_gros_dossier(chemin_serveur) if e["dossier"])
         return sorted(d["Name"] for d in donnees.get("value", []))
 
     def fichiers(self, chemin_serveur: str) -> list[dict]:
         """``[{"Name", "TimeLastModified"}]`` des fichiers d'un dossier, triés par nom."""
-        donnees = self._json(self._api(chemin_serveur, "GetFolderByServerRelativePath",
-                                       "/Files?$select=Name,TimeLastModified&$top=5000"))
+        try:
+            donnees = self._json(self._api(chemin_serveur, "GetFolderByServerRelativePath",
+                                           "/Files?$select=Name,TimeLastModified&$top=5000"))
+        except SeuilListe:                       # dossier de plus de 5 000 éléments : lecture par pages
+            return sorted(({"Name": e["Name"], "TimeLastModified": e["TimeLastModified"]}
+                           for e in self._lister_gros_dossier(chemin_serveur) if not e["dossier"]),
+                          key=lambda f: f["Name"])
         return sorted(donnees.get("value", []), key=lambda f: f["Name"])
+
+    def _lister_gros_dossier(self, chemin_serveur: str) -> list[dict]:
+        """Contenu DIRECT d'un dossier, lu PAR PAGES de 2 000 (``RenderListDataAsStream``, l'appel de
+        l'affichage SharePoint lui-même) : contourne le « seuil d'affichage de liste » des dossiers de
+        plus de 5 000 éléments. → ``[{"Name", "TimeLastModified", "dossier"}]``."""
+        site = site_de(chemin_serveur)
+        biblio = chemin_serveur[len(site):].strip("/").split("/")[0]
+        liste = quote(f"{site}/{biblio}".replace("'", "''"), safe="/")
+        adresse = f"{site}/_api/web/GetList(@l)/RenderListDataAsStream?@l='{liste}'"
+        vue = ("<View><ViewFields><FieldRef Name='FileLeafRef'/><FieldRef Name='FSObjType'/>"
+               "<FieldRef Name='Modified'/></ViewFields>"
+               f"<RowLimit Paged='TRUE'>{PAGE_LISTE}</RowLimit></View>")
+        corps = json.dumps({"parameters": {"__metadata": {"type": "SP.RenderListDataParameters"},
+                                           "RenderOptions": 2, "FolderServerRelativeUrl": chemin_serveur,
+                                           "ViewXml": vue}}).encode("utf-8")
+        elements, suite = [], ""
+        for _ in range(1000):                    # garde-fou : 2 millions d'éléments
+            reponse, _e = self._echange(adresse + suite, methode="POST", donnees=corps, entetes={
+                "Content-Type": "application/json;odata=verbose", "X-RequestDigest": self.jeton(chemin_serveur)})
+            donnees = json.loads(reponse.decode("utf-8"))
+            for ligne in donnees.get("Row", []):
+                nom = ligne.get("FileLeafRef") or ""
+                if nom:
+                    elements.append({"Name": nom, "dossier": str(ligne.get("FSObjType")) == "1",
+                                     "TimeLastModified": ligne.get("Modified.") or ligne.get("Modified")})
+            suivant = donnees.get("NextHref") or ""
+            if not suivant:
+                return elements
+            suite = "&" + suivant.lstrip("?")
+        return elements
 
     def dossiers_et_fichiers(self, chemin_serveur: str) -> dict[str, list[dict]]:
         """Sous-dossiers d'un dossier et leurs fichiers, en **une** requête."""
-        donnees = self._json(self._api(
-            chemin_serveur, "GetFolderByServerRelativePath",
-            "/Folders?$select=Name,Files/Name,Files/TimeLastModified&$expand=Files&$top=5000",
-        ))
+        try:
+            donnees = self._json(self._api(
+                chemin_serveur, "GetFolderByServerRelativePath",
+                "/Folders?$select=Name,Files/Name,Files/TimeLastModified&$expand=Files&$top=5000",
+            ))
+        except SeuilListe:                       # trop d'éléments d'un coup : dossier par dossier
+            return {d: self.fichiers(f"{chemin_serveur}/{d}") for d in self.dossiers(chemin_serveur)}
         return {d["Name"]: sorted(d.get("Files", []), key=lambda f: f["Name"]) for d in donnees.get("value", [])}
 
     def telecharger(self, chemin_fichier: str, destination: str) -> str:
@@ -405,9 +466,29 @@ class ClientSharePoint:
         return res
 
     def recycler_dossier(self, chemin_dossier: str) -> None:
-        """Met le dossier à la **corbeille** du site (restaurable), plutôt que de le supprimer."""
-        self._echange(self._api(chemin_dossier, "GetFolderByServerRelativePath", "/recycle()"),
-                      methode="POST", donnees=b"", entetes={"X-RequestDigest": self.jeton(chemin_dossier)})
+        """Met le dossier à la **corbeille** du site (restaurable), plutôt que de le supprimer.
+        Dossier de plus de 5 000 éléments (refusé d'un bloc) : ses fichiers sont mis à la corbeille
+        un par un (en parallèle), puis le dossier vide."""
+        def recycler():
+            self._echange(self._api(chemin_dossier, "GetFolderByServerRelativePath", "/recycle()"),
+                          methode="POST", donnees=b"", entetes={"X-RequestDigest": self.jeton(chemin_dossier)})
+        try:
+            recycler()
+            return
+        except SeuilListe:
+            pass
+        elements = self._lister_gros_dossier(chemin_dossier)
+        for e in elements:
+            if e["dossier"]:
+                self.recycler_dossier(f"{chemin_dossier}/{e['Name']}")
+
+        def un_fichier(nom):
+            chemin = f"{chemin_dossier}/{nom}"
+            self._echange(self._api(chemin, "GetFileByServerRelativePath", "/recycle()"),
+                          methode="POST", donnees=b"", entetes={"X-RequestDigest": self.jeton(chemin)})
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(un_fichier, [e["Name"] for e in elements if not e["dossier"]]))
+        recycler()
 
     def telecharger_dossier(self, chemin_dossier: str, destination: str, profondeur: int = 3,
                             garder=None, arbre: list[str] | None = None) -> list[str]:
